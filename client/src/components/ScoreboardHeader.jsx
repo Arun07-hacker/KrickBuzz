@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { getBallChip } from '../utils/ballFormat.js';
 import PressureMeter from './PressureMeter.jsx';
@@ -30,14 +31,72 @@ export default function ScoreboardHeader({
     activeInnings === 2 ? teams?.innings1Team || teams?.teamA : teams?.innings2Team || teams?.teamB;
 
   const badgeKey = !online ? 'offline' : wsStatus;
+  const lastBall = recentBalls.length > 0 ? recentBalls[recentBalls.length - 1] : null;
+  const eventKind = lastBall
+    ? lastBall.wicket || lastBall.isWicket
+      ? 'wicket'
+      : lastBall.runsBat === 6
+        ? 'six'
+        : lastBall.runsBat === 4
+          ? 'four'
+          : null
+    : null;
+  const eventLabel =
+    eventKind === 'wicket' ? 'WICKET!' : eventKind === 'six' ? 'SIX!' : eventKind === 'four' ? 'FOUR!' : null;
+
+  const prevMatchIdRef = useRef(activeMatchId);
+  const prevLastSeqRef = useRef(lastBall?.seq ?? null);
+  const [flashSeq, setFlashSeq] = useState(null);
+
+  useEffect(() => {
+    const nextSeq = lastBall?.seq ?? null;
+
+    if (prevMatchIdRef.current !== activeMatchId) {
+      prevMatchIdRef.current = activeMatchId;
+      prevLastSeqRef.current = nextSeq;
+      setFlashSeq(null);
+      return;
+    }
+
+    if (nextSeq === null) {
+      prevLastSeqRef.current = null;
+      return;
+    }
+
+    // Absorb initial hydration without triggering shake/flash animations.
+    if (prevLastSeqRef.current === null) {
+      prevLastSeqRef.current = nextSeq;
+      return;
+    }
+
+    if (nextSeq > prevLastSeqRef.current) {
+      prevLastSeqRef.current = nextSeq;
+      if (eventKind) {
+        setFlashSeq(nextSeq);
+      } else {
+        setFlashSeq(null);
+      }
+    }
+  }, [activeMatchId, lastBall?.seq, eventKind]);
+
+  const isNewHeroEvent = Boolean(eventKind && lastBall && flashSeq === lastBall.seq);
+
+  const teamInitials = (name, fallback = 'TM') => {
+    if (!name) return fallback;
+    const words = String(name).trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+    return String(name).slice(0, 2).toUpperCase();
+  };
 
   return (
     <header className="scoreboard-header">
       <div className="topbar">
         <div className="brand-group">
           <Link to="/" className="brand">
-            <span className="brand-dot" aria-hidden="true" />
-            Krikbuzz Live
+            <span className="brand-mark" aria-hidden="true">
+              <span className="brand-dot" />
+            </span>
+            <span>Krikbuzz <span className="brand-accent">Live</span></span>
           </Link>
           <span
             className={`conn-badge conn-${badgeKey}`}
@@ -62,6 +121,9 @@ export default function ScoreboardHeader({
 
           {user ? (
             <div className="user-pill">
+              <span className="user-avatar" aria-hidden="true">
+                {teamInitials(user.name, 'U')}
+              </span>
               <span className="user-name">{user.name}</span>
               <button type="button" className="btn-ghost btn-sm" onClick={onLogout}>
                 Logout
@@ -99,20 +161,39 @@ export default function ScoreboardHeader({
       )}
 
       {match && scorecard ? (
-        <div className="score-card">
+        <div className={`score-card ${isNewHeroEvent ? `hero-flash-${eventKind}` : ''}`}>
           <div className="score-main-row">
-            <div>
+            <div className="score-hero-left">
               <p className="match-meta">
-                {match.teams?.teamA} vs {match.teams?.teamB} · T{match.format} ·{' '}
-                <span className="status-text">{match.status?.toUpperCase()}</span>
+                <span className="team-crest" aria-hidden="true">
+                  {match.teams?.teamAShort || teamInitials(match.teams?.teamA)}
+                </span>
+                <span>{match.teams?.teamA} vs {match.teams?.teamB}</span>
+                <span className="team-crest alt" aria-hidden="true">
+                  {match.teams?.teamBShort || teamInitials(match.teams?.teamB)}
+                </span>
+                <span className="meta-sep">·</span>
+                <span>T{match.format}</span>
+                <span className="meta-sep">·</span>
+                <span className={`status-text ${match.status === 'live' ? 'is-live' : ''}`}>
+                  {match.status?.toUpperCase()}
+                </span>
                 {match.cycle > 1 ? ` · Cycle ${match.cycle}` : ''}
               </p>
               <div className="score-line">
                 <span className="batting-team">{battingTeam}</span>
-                <span className="score-big">
+                <span
+                  key={`${scorecard.innings}-${scorecard.runs}-${scorecard.wickets}`}
+                  className="score-big score-pop"
+                >
                   {scorecard.runs}/{scorecard.wickets}
                 </span>
                 <span className="score-overs">({scorecard.overs})</span>
+                {eventLabel && (
+                  <span key={`evt-${lastBall.seq}`} className={`hero-event-pill evt-${eventKind}`}>
+                    {eventLabel}
+                  </span>
+                )}
               </div>
               <p className="score-sub">
                 Innings {activeInnings} · CRR <strong>{scorecard.runRate}</strong>

@@ -169,25 +169,65 @@ export async function generateCommentaryLine({
 
     return { text: cleaned, lang: safeLang, source: 'ai', reason: null };
   } catch (err) {
+    const status = err && typeof err === 'object' ? err.status : undefined;
     logger.warn('AI commentary failed or timed out; using template fallback', {
       seq: ball.seq,
       lang: safeLang,
       code: err && typeof err === 'object' ? err.code : undefined,
+      ...(status ? { status } : {}),
       error: err instanceof Error ? err.message : String(err)
     });
-    return { text: template, lang: safeLang, source: 'template', reason: 'provider_error' };
+    return {
+      text: template,
+      lang: safeLang,
+      source: 'template',
+      reason: 'provider_error',
+      ...(status ? { status } : {})
+    };
   }
+}
+
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000;
+const sharedCooldownState = { until: 0 };
+
+/**
+ * Resets the shared HTTP 429 cooldown state (used by tests for isolation).
+ */
+export function resetCommentaryCooldown() {
+  sharedCooldownState.until = 0;
+}
+
+function isCooldownActive(state = sharedCooldownState, now = Date.now()) {
+  return now < state.until;
+}
+
+function triggerRateLimitCooldown(state, cooldownMs, meta = {}) {
+  if (!(cooldownMs > 0)) return false;
+  const now = Date.now();
+  const alreadyActive = now < state.until;
+  state.until = Math.max(state.until, now + cooldownMs);
+  if (!alreadyActive) {
+    logger.warn('Entering AI commentary cooldown after HTTP 429', {
+      ...meta,
+      cooldownMs
+    });
+  }
+  return !alreadyActive;
 }
 
 /**
  * Bounded-concurrency, bounded-queue async worker for ball commentary.
  * Prevents slow LLM calls from starving later deliveries or growing memory
  * unboundedly under load. Dropped jobs fall back immediately to templates.
+ * Also applies a shared cooldown circuit breaker after HTTP 429 responses so
+ * free-tier quota exhaustion never spams the provider or server logs.
  */
 export class CommentaryQueue {
   constructor(options = {}) {
     this.concurrency = options.concurrency ?? 2;
     this.maxQueueSize = options.maxQueueSize ?? 50;
+    this.rateLimitCooldownMs = options.rateLimitCooldownMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+    this.cooldownState = options.cooldownState || sharedCooldownState;
     this.provider = options.provider;
     this.timeoutMs = options.timeoutMs;
     this.persistFn = options.persistFn || defaultPersistCommentary;
@@ -196,7 +236,21 @@ export class CommentaryQueue {
     this.active = 0;
   }
 
+  get llmCooldownUntil() {
+    return this.cooldownState.until;
+  }
+
+  set llmCooldownUntil(value) {
+    this.cooldownState.until = Number(value) || 0;
+  }
+
   enqueue({ matchId, ball, score = null, lang = 'en' }) {
+    if (isCooldownActive(this.cooldownState)) {
+      const text = buildTemplateCommentary(ball, score, lang);
+      void this.#finalize(matchId, ball.seq, lang, text, 'template');
+      return { queued: false, fallback: true, reason: 'rate_limit_cooldown' };
+    }
+
     if (this.queue.length >= this.maxQueueSize) {
       const text = buildTemplateCommentary(ball, score, lang);
       void this.#finalize(matchId, ball.seq, lang, text, 'template');
@@ -232,6 +286,12 @@ export class CommentaryQueue {
       provider: this.provider,
       timeoutMs: this.timeoutMs
     });
+    if (result.status === 429) {
+      triggerRateLimitCooldown(this.cooldownState, this.rateLimitCooldownMs, {
+        matchId: job.matchId,
+        seq: job.ball.seq
+      });
+    }
     await this.#finalize(job.matchId, job.ball.seq, result.lang, result.text, result.source);
   }
 
@@ -275,12 +335,29 @@ export async function getOrGenerateCommentary({
     return { seq, lang: safeLang, text: cachedText, source: 'cache', cached: true };
   }
 
+  if (isCooldownActive(sharedCooldownState)) {
+    return {
+      seq,
+      lang: safeLang,
+      text: buildTemplateCommentary(ball, null, safeLang),
+      source: 'template',
+      cached: false
+    };
+  }
+
   const generated = await generateCommentaryLine({
     ball,
     lang: safeLang,
     provider,
     timeoutMs
   });
+  if (generated.status === 429) {
+    triggerRateLimitCooldown(sharedCooldownState, DEFAULT_RATE_LIMIT_COOLDOWN_MS, {
+      matchId,
+      seq,
+      lang: safeLang
+    });
+  }
   await defaultPersistCommentary({ matchId, seq, lang: safeLang, text: generated.text });
   return { seq, lang: safeLang, text: generated.text, source: generated.source, cached: false };
 }

@@ -1,14 +1,52 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { apiRequest } from '../api.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { formatTimestamp } from '../utils/ballFormat.js';
+
+function getInitials(name) {
+  if (!name) return 'F';
+  const parts = String(name).trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return String(name).slice(0, 2).toUpperCase();
+}
 
 export default function ChatTab({ matchId, messages, loading, error, onRetry, onSent }) {
   const { user, token } = useAuth();
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
+  const [unreadBelow, setUnreadBelow] = useState(false);
+
+  const listRef = useRef(null);
+  const nearBottomRef = useRef(true);
+
+  function handleScroll() {
+    const el = listRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const isNear = distance < 80;
+    nearBottomRef.current = isNear;
+    if (isNear) setUnreadBelow(false);
+  }
+
+  function scrollToBottom() {
+    const el = listRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    nearBottomRef.current = true;
+    setUnreadBelow(false);
+  }
+
+  // Smart auto-scroll: respects the user's reading position.
+  useEffect(() => {
+    if (messages.length === 0) return;
+    if (nearBottomRef.current) {
+      scrollToBottom();
+    } else {
+      setUnreadBelow(true);
+    }
+  }, [messages.length]);
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -24,6 +62,7 @@ export default function ChatTab({ matchId, messages, loading, error, onRetry, on
         body: { text: trimmed }
       });
       setText('');
+      nearBottomRef.current = true;
       if (data.message) onSent?.(data.message);
     } catch (err) {
       if (err.status === 422) {
@@ -66,18 +105,38 @@ export default function ChatTab({ matchId, messages, loading, error, onRetry, on
           <p>No messages yet. Start the match conversation!</p>
         </div>
       ) : (
-        <ul className="chat-list" aria-label="Chat messages">
-          {messages.map((m) => (
-            <li key={m.id} className={`chat-item ${user && m.userId === user.id ? 'mine' : ''}`}>
-              <div className="chat-meta">
-                <strong>{m.userName}</strong>
-                <span>{formatTimestamp(m.createdAt)}</span>
-              </div>
-              {/* Rendered strictly as JSX text node — never dangerouslySetInnerHTML. */}
-              <p className="chat-text">{m.text}</p>
-            </li>
-          ))}
-        </ul>
+        <div className="chat-scroll-wrap">
+          <ul
+            ref={listRef}
+            onScroll={handleScroll}
+            className="chat-list"
+            aria-label="Chat messages"
+          >
+            {messages.map((m) => {
+              const isMine = user && m.userId === user.id;
+              return (
+                <li key={m.id} className={`chat-item ${isMine ? 'mine' : ''}`}>
+                  <span className="row-avatar sm" aria-hidden="true">
+                    {getInitials(m.userName)}
+                  </span>
+                  <div className="chat-bubble">
+                    <div className="chat-meta">
+                      <strong>{m.userName}</strong>
+                      <span>{formatTimestamp(m.createdAt)}</span>
+                    </div>
+                    {/* Rendered strictly as JSX text node — never dangerouslySetInnerHTML. */}
+                    <p className="chat-text">{m.text}</p>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          {unreadBelow && (
+            <button type="button" className="jump-latest-btn" onClick={scrollToBottom}>
+              New messages ↓
+            </button>
+          )}
+        </div>
       )}
 
       {sendError && (

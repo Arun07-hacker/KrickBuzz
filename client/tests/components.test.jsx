@@ -5,6 +5,7 @@ import AskTab from '../src/components/AskTab.jsx';
 import ChatTab from '../src/components/ChatTab.jsx';
 import FeedTab from '../src/components/FeedTab.jsx';
 import PredictTab from '../src/components/PredictTab.jsx';
+import ScoreboardHeader from '../src/components/ScoreboardHeader.jsx';
 import { AuthProvider } from '../src/context/AuthContext.jsx';
 import MatchCentrePage from '../src/pages/MatchCentrePage.jsx';
 
@@ -729,5 +730,71 @@ describe('Phase 7 React components', () => {
     } finally {
       global.WebSocket = origWS;
     }
+  });
+
+  it('ScoreboardHeader triggers wicket hero animation only for newly received wickets, not initial load or match switch', () => {
+    const matchA = {
+      id: 'demo',
+      status: 'live',
+      format: 20,
+      currentInnings: 1,
+      teams: { teamA: 'Alpha', teamB: 'Beta', teamAShort: 'ALP', teamBShort: 'BET' },
+      scorecard: { innings: 1, runs: 10, wickets: 1, overs: '0.3', runRate: '20.00', currentBatters: [], bowlers: [] }
+    };
+    const matchB = {
+      ...matchA,
+      id: 'classic-1',
+      status: 'completed'
+    };
+    const baseProps = {
+      matches: [matchA, matchB],
+      onSelectMatch: () => {},
+      wsStatus: 'connected',
+      online: true,
+      theme: 'dark',
+      onToggleTheme: () => {},
+      user: null,
+      onLogout: () => {}
+    };
+
+    const wicketBall1 = { seq: 3, over: 0, ballInOver: 3, runsBat: 0, extras: 0, wicket: true };
+    const wicketBall2 = { seq: 4, over: 0, ballInOver: 4, runsBat: 0, extras: 0, wicket: true };
+
+    // 1. Initial render with a wicket as the latest ball must NOT flash/shake.
+    const { container, rerender } = render(
+      <MemoryRouter>
+        <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[wicketBall1]} />
+      </MemoryRouter>
+    );
+    expect(container.querySelector('.score-card')).not.toHaveClass('hero-flash-wicket');
+
+    // 2. Receiving a new higher-seq wicket ball MUST trigger the animation.
+    rerender(
+      <MemoryRouter>
+        <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[wicketBall1, wicketBall2]} />
+      </MemoryRouter>
+    );
+    expect(container.querySelector('.score-card')).toHaveClass('hero-flash-wicket');
+
+    // 3. Switching to another match whose latest ball is a wicket must NOT trigger the animation.
+    rerender(
+      <MemoryRouter>
+        <ScoreboardHeader {...baseProps} activeMatchId="classic-1" match={matchB} recentBalls={[wicketBall1]} />
+      </MemoryRouter>
+    );
+    expect(container.querySelector('.score-card')).not.toHaveClass('hero-flash-wicket');
+
+    // 4. Async initial hydration (empty -> wicket) after match switch must NOT trigger the animation.
+    rerender(
+      <MemoryRouter>
+        <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[]} />
+      </MemoryRouter>
+    );
+    rerender(
+      <MemoryRouter>
+        <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[wicketBall1]} />
+      </MemoryRouter>
+    );
+    expect(container.querySelector('.score-card')).not.toHaveClass('hero-flash-wicket');
   });
 });

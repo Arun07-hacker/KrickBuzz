@@ -3,7 +3,7 @@ import http from 'node:http';
 import express from 'express';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { callGeminiText, parseGeminiHttpError } from '../src/ai/llm.js';
 import { createApp } from '../src/app.js';
@@ -12,6 +12,7 @@ import { resetConfigCache } from '../src/config.js';
 import { connectDb, disconnectDb } from '../src/db/connect.js';
 import { AppError } from '../src/errors.js';
 import { matchEvents } from '../src/events.js';
+import { logger } from '../src/logger.js';
 import { Ball, ensureAllIndexes, Summary } from '../src/models/index.js';
 import { ASK_RATE_LIMIT_MAX, createAiRouter } from '../src/routes/ai.js';
 import { seedAdminUser } from '../src/services/auth.js';
@@ -19,7 +20,9 @@ import { askMatch, REFUSAL_MESSAGE } from '../src/services/ask.js';
 import {
   buildTemplateCommentary,
   CommentaryQueue,
-  generateCommentaryLine
+  generateCommentaryLine,
+  getOrGenerateCommentary,
+  resetCommentaryCooldown
 } from '../src/services/commentary.js';
 import { appendBallAtomic, CLASSIC_MATCH_ID, DEMO_MATCH_ID, seedMatches } from '../src/services/matches.js';
 import { generateInningsSummary } from '../src/services/summaries.js';
@@ -482,6 +485,104 @@ describe('Phase 6 APIs, 15+ Golden Ask tests, Innings Summary & WS payloads', ()
       if (prevModel === undefined) delete process.env.GEMINI_MODEL;
       else process.env.GEMINI_MODEL = prevModel;
       resetConfigCache();
+    }
+  });
+
+  it('CommentaryQueue triggers cooldown circuit breaker after HTTP 429 and falls back immediately', async () => {
+    const events = new EventEmitter();
+    const emitted = [];
+    events.on('commentary', (c) => emitted.push(c));
+
+    let providerCalls = 0;
+    const queue = new CommentaryQueue({
+      concurrency: 1,
+      maxQueueSize: 10,
+      rateLimitCooldownMs: 120,
+      events,
+      persistFn: async () => {},
+      provider: async () => {
+        providerCalls += 1;
+        const err = new Error('Gemini API HTTP 429 (RESOURCE_EXHAUSTED)');
+        err.code = 'LLM_HTTP_ERROR';
+        err.status = 429;
+        throw err;
+      }
+    });
+
+    const ball = { seq: 1, over: 0, ballInOver: 1, batter: 'Aarav', bowler: 'Sandeep', runsBat: 4, extras: 0, wicket: false };
+    try {
+      queue.enqueue({ matchId: 'demo', ball, lang: 'en' });
+      await new Promise((r) => setTimeout(r, 30));
+
+      // During cooldown, enqueue bypasses provider and immediately emits template.
+      const during = queue.enqueue({ matchId: 'demo', ball: { ...ball, seq: 2 }, lang: 'en' });
+      expect(during).toEqual({ queued: false, fallback: true, reason: 'rate_limit_cooldown' });
+      expect(providerCalls).toBe(1);
+
+      // Wait for cooldown to expire; next ball retries provider cleanly.
+      await new Promise((r) => setTimeout(r, 150));
+      queue.enqueue({ matchId: 'demo', ball: { ...ball, seq: 3 }, lang: 'en' });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(providerCalls).toBe(2);
+      expect(emitted.length).toBe(3);
+      expect(emitted.every((e) => e.source === 'template')).toBe(true);
+    } finally {
+      resetCommentaryCooldown();
+    }
+  });
+
+  it('deduplicates concurrent 429 cooldown logs and shares cooldown with getOrGenerateCommentary()', async () => {
+    resetCommentaryCooldown();
+    const warnSpy = vi.spyOn(logger, 'warn');
+    let lazyCalls = 0;
+
+    try {
+      const queue = new CommentaryQueue({
+        concurrency: 2,
+        maxQueueSize: 10,
+        rateLimitCooldownMs: 300,
+        events: new EventEmitter(),
+        persistFn: async () => {},
+        provider: async () => {
+          await new Promise((r) => setTimeout(r, 25));
+          const err = new Error('Gemini API HTTP 429 (RESOURCE_EXHAUSTED)');
+          err.code = 'LLM_HTTP_ERROR';
+          err.status = 429;
+          throw err;
+        }
+      });
+
+      const base = { over: 0, ballInOver: 1, batter: 'Aarav', bowler: 'Sandeep', runsBat: 1, extras: 0, wicket: false };
+      queue.enqueue({ matchId: 'demo', ball: { ...base, seq: 101 }, lang: 'en' });
+      queue.enqueue({ matchId: 'demo', ball: { ...base, seq: 102 }, lang: 'en' });
+      await new Promise((r) => setTimeout(r, 80));
+
+      // Two concurrent 429s should emit the "Entering AI commentary cooldown" log only ONCE.
+      const cooldownLogs = warnSpy.mock.calls.filter(
+        ([msg]) => msg === 'Entering AI commentary cooldown after HTTP 429'
+      );
+      expect(cooldownLogs).toHaveLength(1);
+
+      // On-demand multilingual lookup must share the active cooldown without calling the provider.
+      const existingBall = await Ball.findOne({ matchId: CLASSIC_MATCH_ID }).sort({ seq: 1 }).lean();
+      expect(existingBall).toBeTruthy();
+
+      const res = await getOrGenerateCommentary({
+        matchId: CLASSIC_MATCH_ID,
+        seq: existingBall.seq,
+        lang: 'ta',
+        provider: async () => {
+          lazyCalls += 1;
+          return 'Should not be called during cooldown';
+        }
+      });
+      expect(lazyCalls).toBe(0);
+      expect(res.source).toBe('template');
+      expect(res.lang).toBe('ta');
+      expect(res.cached).toBe(false);
+    } finally {
+      warnSpy.mockRestore();
+      resetCommentaryCooldown();
     }
   });
 });

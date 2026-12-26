@@ -76,7 +76,7 @@ function percentile(sorted, p) {
 function summarizeNumbers(values) {
   const sorted = [...values].sort((a, b) => a - b);
   if (sorted.length === 0) {
-    return { count: 0, min: 0, avg: 0, p50: 0, p95: 0, max: 0 };
+    return { count: 0, min: 0, avg: 0, p50: 0, p95: 0, p99: 0, max: 0 };
   }
   const sum = sorted.reduce((a, b) => a + b, 0);
   return {
@@ -85,6 +85,7 @@ function summarizeNumbers(values) {
     avg: Number((sum / sorted.length).toFixed(1)),
     p50: percentile(sorted, 50),
     p95: percentile(sorted, 95),
+    p99: percentile(sorted, 99),
     max: Number(sorted[sorted.length - 1].toFixed(1))
   };
 }
@@ -511,6 +512,7 @@ async function run() {
       Samples: liveLatStats.count,
       'p50 (ms)': liveLatStats.p50,
       'p95 (ms)': liveLatStats.p95,
+      'p99 (ms)': liveLatStats.p99,
       'max (ms)': liveLatStats.max,
       Uncertainty: uncertaintyText
     }
@@ -522,6 +524,7 @@ async function run() {
       AvgClients: avgLiveClientsPerBall,
       'p50 (ms)': spreadStats.p50,
       'p95 (ms)': spreadStats.p95,
+      'p99 (ms)': spreadStats.p99,
       'max (ms)': spreadStats.max
     }
   ]);
@@ -561,14 +564,14 @@ async function run() {
 | Socket/parse errors | ${errors.length} |
 
 ### LIVE Ball Latency (excludes replay/recovered balls)
-| Samples | Min (ms) | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) | Uncertainty |
-| --- | --- | --- | --- | --- | --- | --- |
-| ${liveLatStats.count} | ${liveLatStats.min} | ${liveLatStats.avg} | ${liveLatStats.p50} | ${liveLatStats.p95} | ${liveLatStats.max} | ${uncertaintyText} |
+| Samples | Min (ms) | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Uncertainty |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ${liveLatStats.count} | ${liveLatStats.min} | ${liveLatStats.avg} | ${liveLatStats.p50} | ${liveLatStats.p95} | ${liveLatStats.p99} | ${liveLatStats.max} | ${uncertaintyText} |
 
 ### Clock-Independent Fan-Out Spread (\`max(receiveTs) - min(receiveTs)\` per live ball)
-| Live Balls | Avg Live Clients/Ball | Min (ms) | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) |
-| --- | --- | --- | --- | --- | --- | --- |
-| ${spreadStats.count} | ${avgLiveClientsPerBall} | ${spreadStats.min} | ${spreadStats.avg} | ${spreadStats.p50} | ${spreadStats.p95} | ${spreadStats.max} |
+| Live Balls | Avg Live Clients/Ball | Min (ms) | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ${spreadStats.count} | ${avgLiveClientsPerBall} | ${spreadStats.min} | ${spreadStats.avg} | ${spreadStats.p50} | ${spreadStats.p95} | ${spreadStats.p99} | ${spreadStats.max} |
 
 ### REPLAY / Reconnect Catch-Up (separate from live latency)
 | Initial Replay Balls | Reconnect Recovered Balls | Catch-Up Events | Min (ms) | p50 (ms) | p95 (ms) | Max (ms) |

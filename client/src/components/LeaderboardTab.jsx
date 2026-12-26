@@ -1,5 +1,12 @@
 import { useAuth } from '../context/AuthContext.jsx';
 
+function getInitials(name) {
+  if (!name) return 'F';
+  const parts = String(name).trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return String(name).slice(0, 2).toUpperCase();
+}
+
 export default function LeaderboardTab({ leaderboard, loading, error, onRetry }) {
   const { user } = useAuth();
 
@@ -51,14 +58,30 @@ export default function LeaderboardTab({ leaderboard, loading, error, onRetry })
             <tbody>
               {leaderboard.map((row) => {
                 const isMe = user && row.userId === user.id;
+                const podiumClass =
+                  row.rank === 1
+                    ? 'rank-gold'
+                    : row.rank === 2
+                      ? 'rank-silver'
+                      : row.rank === 3
+                        ? 'rank-bronze'
+                        : '';
                 return (
-                  <tr key={row.userId} className={isMe ? 'lb-me' : ''}>
-                    <td>#{row.rank}</td>
+                  <tr key={row.userId} className={`lb-row ${podiumClass} ${isMe ? 'lb-me' : ''}`}>
                     <td>
-                      {row.name} {isMe && <span className="you-chip">You</span>}
+                      <span className={`rank-badge ${podiumClass}`}>#{row.rank}</span>
                     </td>
                     <td>
-                      <strong>{row.points}</strong>
+                      <span className="lb-player">
+                        <span className="row-avatar" aria-hidden="true">
+                          {getInitials(row.name)}
+                        </span>
+                        <span className="lb-name">{row.name}</span>
+                        {isMe && <span className="you-chip">You</span>}
+                      </span>
+                    </td>
+                    <td>
+                      <strong className="lb-pts">{row.points}</strong>
                     </td>
                     <td>{row.correct}</td>
                     <td>{row.partial ?? 0}</td>

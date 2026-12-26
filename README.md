@@ -34,7 +34,7 @@ Cricket fans following live matches on mobile networks face unreliable connectio
 | **M3** Realtime WebSocket Hub (`/ws`) | **Done** | `since` omitted = live only; explicit `since=<n>` = buffering-first handoff + `500`/batch cursor replay + loop-drained buffer flush + `seq` de-dupe; drain-wait replay backpressure (`256 KiB` mark, single `30s` deadline); `20s` heartbeat; slimmed ball payloads; 3-cycle `demo` retention. |
 | **M4** Over Predictions & Leaderboard | **Done** | Buckets `0-5` / `6-10` / `11+`, locked once over starts (`409`), race-safe `cycleId`-scoped unique index (`E11000` → `409`), idempotent insert-first `overResults` scoring (10 exact / 3 adjacent / 0 miss), live `leaderboard` WS push. |
 | **M5** Moderated Fan Chat | **Done** | Sliding-window `5 msg / 10s / user` (`429` + `Retry-After`), 3-stage moderation (Zod + local English/Hinglish/spam filter + AI fail-open `3s` timeout), `422` never stored or broadcast, JSX-only rendering (XSS-safe). |
-| **M6** AI Commentary & Ask the Match | **Done (with template fallback)** | Bounded async `CommentaryQueue` (`concurrency=2`, `cap=50`, `3s` timeout), lazy multilingual (`en`/`hinglish`/`hi`/`ta`) caching, public `POST /ask` (`60/min/IP`), rules-first intent classifier, Mongo/code facts, prompt-injection guard, `validateNumericalClaims()`. **Honest note:** Production Gemini currently returns `HTTP 429 RESOURCE_EXHAUSTED` (free-tier quota), so deterministic templates serve commentary safely without errors or delays. |
+| **M6** AI Commentary & Ask the Match | **Done (with template fallback)** | Bounded async `CommentaryQueue` (`concurrency=2`, `cap=50`, `3s` timeout, `60s` HTTP `429` cooldown circuit breaker), lazy multilingual (`en`/`hinglish`/`hi`/`ta`) caching, public `POST /ask` (`60/min/IP`), rules-first intent classifier, Mongo/code facts, prompt-injection guard, `validateNumericalClaims()`. **Honest note:** Production Gemini currently returns `HTTP 429 RESOURCE_EXHAUSTED` (free-tier quota), so deterministic templates serve commentary safely without errors or delays. |
 | **G2** Innings Summaries | **Done** | 3 deterministic highlights per innings, LLM phrasing with numerical validator + template fallback, idempotent `(matchId, cycleId, innings)` unique index, `summary` WS push. |
 | **M7** React 18 Mobile-First PWA | **Done** | Responsive from `360px`, dark/light themes, keyboard-accessible tabs, throttled `aria-live` announcements, `useMatchSocket` (exp backoff + jitter), service worker caching app shell + public `GET /api/matches` only. |
 | **Unique Features** | **Done** | Code-computed Win Probability / Pressure Meter, real 10s **Reconnect Lab**, Voice Ask (Web Speech API, feature-detected), Commentary Language Toggle (`en`/`hinglish`/`hi`/`ta`). |
@@ -315,9 +315,9 @@ node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId
 
 | Verification Suite | Verified Result | Notes |
 | --- | --- | --- |
-| **Backend tests (Vitest + Supertest)** | **88 / 88 passed** (8 files) | Auth/RBAC, scorecard, atomic `seq`, retention, WS replay/drain-wait, predictions race, chat/moderation, 15+ golden Ask tests, Gemini error redaction. |
-| **Frontend tests (Vitest + RTL)** | **14 / 14 passed** (2 files) | `useMatchSocket` reconnect/de-dupe, Reconnect Lab, slim ball handling, cycle rollover, Feed/Predict/Chat/Ask components. |
-| **Production Vite build** | **Passed** (`3.83s`) | `dist/assets/index-BkhEVezh.js` (`206.88 kB`, gzip `66.41 kB`). |
+| **Backend tests (Vitest + Supertest)** | **90 / 90 passed** (8 files) | Auth/RBAC, scorecard, atomic `seq`, retention, WS replay/drain-wait, predictions race, chat/moderation, 15+ golden Ask tests, Gemini error redaction & shared `429` cooldown circuit breaker. |
+| **Frontend tests (Vitest + RTL)** | **15 / 15 passed** (2 files) | `useMatchSocket` reconnect/de-dupe, Reconnect Lab, slim ball handling, cycle rollover, wicket hero animation guard, Feed/Predict/Chat/Ask components. |
+| **Production Vite build** | **Passed** (`~1.5s`) | `dist/assets/index-COQLxhwN.js` (`209.87 kB`, gzip `67.23 kB`), `index-CK3SOvBE.css` (`24.00 kB`, gzip `5.74 kB`). |
 | **Render production smoke test** | **13 / 13 passed** | Verified against `https://krikbuzz-live-h10t.onrender.com` (`WS since=460 -> [461,462,463,464]`). |
 | **Fly.io WAN load test (`--since latest`)** | **50 / 50 passed** | `250` initial replay balls, `0` gaps/dupes/OOO/errors, LIVE p50 `295 ms` / p95 `771 ms` / max `1,463 ms`. |
 | **Fly.io WAN load test (`--since 0`)** | **50 / 50 passed** | `16,135` initial replay balls, `0` gaps/dupes/OOO/errors, LIVE p50 `302 ms` / p95 `5,682 ms` / max `9,695 ms`. |
@@ -340,7 +340,7 @@ node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId
 ### Where AI Assisted During Development
 - Scaffolding MERN project layout, Mongoose schemas/indexes, Express middleware, and Docker/Fly/Render configs.
 - Implementing the pure `computeScorecard(balls)` engine, `MatchSimulator`, batched WS replay handoff, `cycleId` isolation, rate-limiting/moderation pipeline, grounded Ask-the-Match validator, commentary queue, and React 18 PWA components.
-- Writing Vitest/Supertest/Testing-Library test suites (**88 backend + 14 frontend = 102 total**) and `scripts/loadtest.js` with RTT clock-skew calibration.
+- Writing Vitest/Supertest/Testing-Library test suites (**90 backend + 15 frontend = 105 total**) and `scripts/loadtest.js` with RTT clock-skew calibration and `p50`/`p95`/`p99`/`max` reporting.
 - Drafting documentation (`README.md`, `ARCHITECTURE.md`, `docs/*.md`, GitHub Actions CI workflow).
 
 ### Verified & Owned by Me
