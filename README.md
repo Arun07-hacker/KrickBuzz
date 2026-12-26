@@ -31,15 +31,15 @@ Cricket fans following live matches on mobile networks face unreliable connectio
 | --- | --- | --- |
 | **M1** Auth & RBAC (`fan` / `admin`) | **Done** | `bcryptjs` hashing, HS256 JWT with DB re-lookup, hardcoded `'fan'` on signup, idempotent env-seeded admin, failure-only login limiter (`30/min` IP+email, `200/min` IP), signup limiter (`60/min/IP`). |
 | **M2** Ball Model, Scorecard & Simulator | **Done** | Pure `computeScorecard(balls)`, atomic `$inc` `seq` + startup `reconcileLastSeq()`, always-live T20 `demo` simulator (3s interval, UUID `cycleId` per run), seeded completed `classic-1` match, admin `POST /simulate`. |
-| **M3** Realtime WebSocket Hub (`/ws`) | **Done** | `since` omitted = live only; explicit `since=<n>` = buffering-first handoff + `500`/batch cursor replay + loop-drained buffer flush + `seq` de-dupe; drain-wait replay backpressure (`256 KiB` mark, single `30s` deadline); `20s` heartbeat; slimmed ball payloads; 3-cycle `demo` retention. |
+| **M3** Realtime WebSocket Hub (`/ws`) | **Done** | `since` omitted = most recent **20** balls ascending then live; `since=0` = full retained replay; `since=n` = `seq > n` ascending; buffering-first handoff + `500`/batch cursor replay + loop-drained buffer flush + `seq` de-dupe; drain-wait replay backpressure (`256 KiB` mark, single `30s` deadline); `20s` heartbeat; separate `scorecard` WS event; `cycleId` on `leaderboard` WS push; 3-cycle `demo` retention. |
 | **M4** Over Predictions & Leaderboard | **Done** | Buckets `0-5` / `6-10` / `11+`, locked once over starts (`409`), race-safe `cycleId`-scoped unique index (`E11000` → `409`), idempotent insert-first `overResults` scoring (10 exact / 3 adjacent / 0 miss), live `leaderboard` WS push. |
 | **M5** Moderated Fan Chat | **Done** | Sliding-window `5 msg / 10s / user` (`429` + `Retry-After`), 3-stage moderation (Zod + local English/Hinglish/spam filter + AI fail-open `3s` timeout), `422` never stored or broadcast, JSX-only rendering (XSS-safe). |
-| **M6** AI Commentary & Ask the Match | **Done (with template fallback)** | Bounded async `CommentaryQueue` (`concurrency=2`, `cap=50`, `3s` timeout, `60s` HTTP `429` cooldown circuit breaker), lazy multilingual (`en`/`hinglish`/`hi`/`ta`) caching, public `POST /ask` (`60/min/IP`), rules-first intent classifier, Mongo/code facts, prompt-injection guard, `validateNumericalClaims()`. **Honest note:** Production Gemini currently returns `HTTP 429 RESOURCE_EXHAUSTED` (free-tier quota), so deterministic templates serve commentary safely without errors or delays. |
+| **M6** AI Commentary & Ask the Match | **Done (with template fallback)** | `CommentaryQueue` (`concurrency=2`, `cap=50`, `3s` timeout) + token-bucket budget (`COMMENTARY_KEY_MOMENTS_ONLY=false`, `COMMENTARY_AI_PER_MINUTE=12`, reserves tokens for `4`/`6`/`wicket`) + hourly AI-vs-template stats + global `1m→5m→15m` HTTP `429` backoff + optional `GROQ_API_KEY` secondary provider. Public `POST /ask` (`60/min/IP`): rules-first classifier (incl. `over_by_over`, inn-1 RRR note), foreign-sport/player roster guard, prompt-injection guard, `validateNumericalClaims()`. |
 | **G2** Innings Summaries | **Done** | 3 deterministic highlights per innings, LLM phrasing with numerical validator + template fallback, idempotent `(matchId, cycleId, innings)` unique index, `summary` WS push. |
 | **M7** React 18 Mobile-First PWA | **Done** | Responsive from `360px`, dark/light themes, keyboard-accessible tabs, throttled `aria-live` announcements, `useMatchSocket` (exp backoff + jitter), service worker caching app shell + public `GET /api/matches` only. |
 | **Unique Features** | **Done** | Code-computed Win Probability / Pressure Meter, real 10s **Reconnect Lab**, Voice Ask (Web Speech API, feature-detected), Commentary Language Toggle (`en`/`hinglish`/`hi`/`ta`). |
-| **G1** Multi-instance Redis Pub/Sub | **Not done** | Design documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [ARCHITECTURE.md](ARCHITECTURE.md). |
-| **Wicket Web Push (VAPID)** | **Not done** | Intentionally deferred to focus on graded contracts. |
+| **G1** Multi-instance Redis Pub/Sub | **Done** | Optional in local dev; mandatory when `MULTI_INSTANCE=true` in production. Bridges all 6 events (`ball`, `scorecard`, `commentary`, `chat`, `leaderboard`, `summary`), backs rate limiters (`ZSET` sliding window), and runs `SimulatorLeaderElector` (`SET NX PX` lease). No sticky sessions required. |
+| **Wicket Web Push (VAPID)** | **Done** | `PushSubscription` model, `/api/push/*` routes, async wicket worker with `404`/`410` auto-cleanup, SW `push`/`notificationclick` handlers, and feature-detected `PushToggle` UI. Requires `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY`. |
 | **Browser E2E / Lighthouse Audit** | **Not done** | Automated tests use Vitest + Supertest + Testing Library + jsdom. |
 
 ---
@@ -208,17 +208,20 @@ sequenceDiagram
 | `GET /api/auth/me` | Bearer | `200`, `401` | `{ user }` |
 | `GET /api/matches` | Public | `200` | `{ matches: [...] }` (`demo` first + `classic-1`) |
 | `GET /api/matches/:id` | Public | `200`, `404` | `{ match: { ..., scorecard } }` |
-| `GET /api/matches/:id/balls?since=0&limit=5000` | Public | `200`, `400`, `404` | `{ balls: [...] }` strictly `seq > since` asc (cap `5000`, slim nulls) |
+| `GET /api/matches/:id/balls?since=0&limit=5000` | Public | `200`, `400`, `404` | `{ balls: [...] }` strictly `seq > since` asc (non-int/negative `since` coerced to `0`, cap `5000`) |
 | `GET /api/matches/:id/balls/:seq/commentary?lang=en` | Public | `200`, `400`, `404` | Lazy cached `en` \| `hinglish` \| `hi` \| `ta` commentary |
 | `POST /api/matches/:id/simulate` | Admin | `200`, `400`, `401`, `403`, `404` | `{ action: "step"\|"fast_forward"\|"restart", count?: 1..60 }` |
-| `POST /api/matches/:id/predictions` | Bearer | `201`, `400`, `401`, `404`, `409` | `{ innings, over, bucket }`; JSON numbers required |
+| `POST /api/matches/:id/predictions` | Bearer | `201`, `400`, `401`, `404`, `409` | `{ innings, over, bucket }`; rejects past/future innings (`400`), started overs (`409`), duplicates (`409`) |
 | `GET /api/matches/:id/predictions/me` | Bearer | `200`, `401`, `404` | Active-cycle predictions for current user |
 | `GET /api/matches/:id/leaderboard` | Public | `200`, `404` | Ranked users (`rank, userId, name, points, correct, partial, total`) |
 | `GET /api/matches/:id/chat?limit=50` | Public | `200`, `400`, `404` | Oldest → newest chat history (max `100`) |
 | `POST /api/matches/:id/chat` | Bearer | `201`, `400`, `401`, `404`, `422`, `429` | `422` moderation block; `429` (`5/10s/user` + `Retry-After`) |
 | `POST /api/matches/:id/ask` | Public | `200`, `400`, `404`, `429` | `{ question }` → `{ answer, facts, intent, source }` (`60/min/IP`) |
 | `GET /api/matches/:id/summaries` | Public | `200`, `404` | `{ summaries: [...] }` (3 highlights/innings, active `cycleId`) |
-| `WS /ws?matchId=<id>&since=<seq>` | Public | Close `4000`/`4004`/`4008` | `since` omitted = live only; explicit `since` replays `seq > n` asc |
+| `GET /api/push/vapid-public-key` | Public | `200` | `{ enabled, publicKey }` for opt-in wicket alerts |
+| `POST /api/push/subscribe` | Public | `201`, `400` | Saves Web Push subscription (`endpoint`, `keys`, `matchId`) |
+| `POST /api/push/unsubscribe` | Public | `200`, `400` | Removes Web Push subscription by `endpoint` |
+| `WS /ws?matchId=<id>&since=<seq>` | Public | Close `4000`/`4004`/`4008` | `since` omitted = latest **20** balls then live; `since=0` = full retained replay; `since=n` = `seq > n` asc |
 
 ---
 
@@ -244,7 +247,7 @@ sequenceDiagram
 | **Idle / Uptime** | Sleeps after **15 min** inactivity (~1 min cold start) | Stops every **5 min** continuous uptime on trial |
 | **Database** | Isolated Atlas DB name (confirmed separate from Fly) | Separate Atlas DB name |
 | **Config** | [render.yaml](render.yaml) (`autoDeploy: false`, Docker) | [fly.toml](fly.toml) (Docker) |
-| **Deployed Commit** | `49f4793` (includes `gemini-3.8-flash` fix) | `fabf70f` |
+| **Deployment Note** | Live Render deployment confirmed at `https://krikbuzz-live-h10t.onrender.com` (deploy latest `main` manually via dashboard) | Secondary trial host (redeploy manually if used) |
 
 Both deployments use the same multi-stage [Dockerfile](Dockerfile) serving `client/dist`, `/api/*`, `/ws`, and the `demo` simulator from a single Node.js process.
 
@@ -273,6 +276,12 @@ npm --prefix server run dev
 npm --prefix client run dev
 ```
 
+### Test Logins
+| Role | Email | Password | Notes |
+| --- | --- | --- | --- |
+| **Admin** | `ADMIN_EMAIL` (default `admin@krikbuzz.local`) | `ChooseA-Throwaway-Pass1` *(set via `ADMIN_PASSWORD` env var on deploy)* | Re-synced on every startup via `seedAdminUser()` (`$set` updates `passwordHash` and `role`). Required only for `POST /api/matches/:id/simulate`. |
+| **Fan** | Sign up with any email at `/signup` | Your chosen password (≥ 6 chars) | Public signup always assigns `role: "fan"` (ignores client `role`). |
+
 ### Environment Variables (Placeholders Only)
 
 | Variable | Required? | Secret? | Default | Purpose |
@@ -289,8 +298,19 @@ npm --prefix client run dev
 | `ADMIN_NAME` | No | No | `Match Admin` | Seeded admin display name |
 | `SIMULATOR_INTERVAL_MS` | No | No | `3000` | Simulated ball interval (ms) |
 | `SIMULATOR_AUTOSTART` | No | No | `true` | Auto-start `demo` simulator on boot |
+| `SIMULATOR_LEADER` | No | No | `auto` | `auto` (Redis lease), `true`, or `false` |
+| `REDIS_URL` | If `MULTI_INSTANCE=true` | **Yes** | `""` | Enables Redis Pub/Sub bridge, shared rate limits, and simulator leader election |
+| `MULTI_INSTANCE` | No | No | `false` | Set `true` in production multi-node deploys (requires `REDIS_URL`) |
+| `MODERATION_AI_FAIL_MODE` | No | No | `local_fallback` | `local_fallback` (keep local rules active on AI outage) or `closed` (return `422` when AI unavailable) |
+| `VAPID_PUBLIC_KEY` | No | No | `""` | Web Push VAPID public key (enables wicket alerts UI) |
+| `VAPID_PRIVATE_KEY` | No | **Yes** | `""` | Web Push VAPID private key |
+| `VAPID_SUBJECT` | No | No | `mailto:admin@krikbuzz.local` | VAPID contact URI |
 | `GEMINI_API_KEY` | No | **Yes** | `""` | Optional Google AI Studio key |
 | `GEMINI_MODEL` | No | No | `gemini-3.8-flash` | Gemini model ID |
+| `GROQ_API_KEY` | No | **Yes** | `""` | Optional secondary Groq key used automatically while Gemini is in `429` cooldown |
+| `GROQ_MODEL` | No | No | `llama-3.1-8b-instant` | Groq OpenAI-compatible model ID |
+| `COMMENTARY_KEY_MOMENTS_ONLY` | No | No | `false` | Set `true` to invoke LLM only on `4`/`6`/`wicket` deliveries |
+| `COMMENTARY_AI_PER_MINUTE` | No | No | `12` | Token-bucket AI commentary budget per minute (reserves up to 3 tokens for `4`/`6`/`wicket`) |
 | `LLM_TIMEOUT_COMMENTARY_MS` | No | No | `3000` | Hard timeout for commentary calls |
 | `LLM_TIMEOUT_ASK_MS` | No | No | `6000` | Hard timeout for Ask & summary calls |
 | `LLM_TIMEOUT_MODERATION_MS` | No | No | `3000` | Hard timeout for chat moderation calls |
@@ -315,23 +335,24 @@ node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId
 
 | Verification Suite | Verified Result | Notes |
 | --- | --- | --- |
-| **Backend tests (Vitest + Supertest)** | **90 / 90 passed** (8 files) | Auth/RBAC, scorecard, atomic `seq`, retention, WS replay/drain-wait, predictions race, chat/moderation, 15+ golden Ask tests, Gemini error redaction & shared `429` cooldown circuit breaker. |
-| **Frontend tests (Vitest + RTL)** | **15 / 15 passed** (2 files) | `useMatchSocket` reconnect/de-dupe, Reconnect Lab, slim ball handling, cycle rollover, wicket hero animation guard, Feed/Predict/Chat/Ask components. |
-| **Production Vite build** | **Passed** (`~1.5s`) | `dist/assets/index-COQLxhwN.js` (`209.87 kB`, gzip `67.23 kB`), `index-CK3SOvBE.css` (`24.00 kB`, gzip `5.74 kB`). |
-| **Render production smoke test** | **13 / 13 passed** | Verified against `https://krikbuzz-live-h10t.onrender.com` (`WS since=460 -> [461,462,463,464]`). |
+| **Backend tests (Vitest + Supertest)** | **107 / 107 passed** (11 files) | Auth/RBAC + prod weak-pw guard + Google Fonts CSP, scorecard, atomic `seq`, retention, WS omitted-`since` latest-20 + `leaderboard` `cycleId` + `scorecard` events + drain-wait, REST `since` coercion, predictions race + future-innings lock, chat/moderation (`local_fallback` & `closed`), 23+ golden Ask tests + entity validator, commentary budget + `1m→5m→15m` backoff + Groq fallback, Redis Pub/Sub/rate-limit/leader election, Web Push wicket alerts + `410` cleanup, DB/LLM outage simulation. |
+| **Frontend tests (Vitest + RTL)** | **16 / 16 passed** (2 files) | `useMatchSocket` reconnect/de-dupe, live WS `scorecard` (no per-ball polling), Reconnect Lab, slim ball handling, cycle rollover, wicket hero animation guard, Feed/Predict/Chat/Ask components. |
+| **Production Vite build** | **Passed** (`1.52s`) | `dist/assets/index-CUJmHByX.js` (`211.85 kB`, gzip `67.87 kB`), `index-CK3SOvBE.css` (`24.00 kB`, gzip `5.74 kB`). |
+| **Render production smoke test** | **13 / 13 passed** | Verified against `https://krikbuzz-live-h10t.onrender.com` (prior deploy). |
 | **Fly.io WAN load test (`--since latest`)** | **50 / 50 passed** | `250` initial replay balls, `0` gaps/dupes/OOO/errors, LIVE p50 `295 ms` / p95 `771 ms` / max `1,463 ms`. |
 | **Fly.io WAN load test (`--since 0`)** | **50 / 50 passed** | `16,135` initial replay balls, `0` gaps/dupes/OOO/errors, LIVE p50 `302 ms` / p95 `5,682 ms` / max `9,695 ms`. |
-| **Secret scan** | **0 hits** (95 files) | No `.env`, API keys, private keys, or credentials committed. |
+| **Secret scan** | **0 real secrets** | Full git history scanned; only `.env.example` placeholder matched. |
 
-*(Full metrics and caveats: [docs/LOADTEST.md](docs/LOADTEST.md). `p99` and live CPU/RAM % are not reported by `scripts/loadtest.js`.)*
+*(Full metrics and caveats: [docs/LOADTEST.md](docs/LOADTEST.md). `scripts/loadtest.js` reports min, avg, p50, p95, p99, and max; live server CPU/RAM % were unavailable from `fly status`.)*
 
 ---
 
 ## 14. Known Limitations & Future Improvements
 - **Gemini free-tier quota (`HTTP 429 RESOURCE_EXHAUSTED`):** Calling Gemini every 3s (`20 RPM`) exceeds free-tier limits on Render; deterministic templates keep every ball instant and crash-free. Future improvement: invoke Gemini only for high-impact events (`4`, `6`, `wicket`), Ask Match, and innings summaries, with a cooldown circuit breaker.
 - **Free-tier hosting sleep & compute:** Render Free sleeps after 15 min idle (~1 min cold start) with `0.1 CPU / 512 MB RAM`; Fly.io trial stops every 5 min without billing.
-- **Single-instance design:** Rate limiters are process-local (`Map`). Horizontal scaling requires Redis Pub/Sub (G1) and Redis sliding-window rate limits.
-- **Deferred items:** Wicket Web Push notifications (VAPID), Playwright browser E2E / Lighthouse audit, and major-version upgrades for the 5 upstream `npm audit --omit=dev` advisories documented in [docs/SECURITY.md](docs/SECURITY.md).
+- **Single-node deployment default:** When `REDIS_URL` is unset, rate limiters and event broadcasting stay in-process for easy single-machine dev/hosting. Set `MULTI_INSTANCE=true` + `REDIS_URL` when running 2+ instances.
+- **VAPID keys required for live Web Push:** The push endpoints, worker, SW handlers, and opt-in UI are implemented and tested; generate and set `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` in production to activate browser alerts.
+- **Deferred items:** Playwright browser E2E / Lighthouse audit, and major-version upgrades for upstream `npm audit --omit=dev` advisories documented in [docs/SECURITY.md](docs/SECURITY.md).
 
 ---
 
@@ -340,7 +361,7 @@ node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId
 ### Where AI Assisted During Development
 - Scaffolding MERN project layout, Mongoose schemas/indexes, Express middleware, and Docker/Fly/Render configs.
 - Implementing the pure `computeScorecard(balls)` engine, `MatchSimulator`, batched WS replay handoff, `cycleId` isolation, rate-limiting/moderation pipeline, grounded Ask-the-Match validator, commentary queue, and React 18 PWA components.
-- Writing Vitest/Supertest/Testing-Library test suites (**90 backend + 15 frontend = 105 total**) and `scripts/loadtest.js` with RTT clock-skew calibration and `p50`/`p95`/`p99`/`max` reporting.
+- Writing Vitest/Supertest/Testing-Library test suites (**107 backend + 16 frontend = 123 total**) and `scripts/loadtest.js` with RTT clock-skew calibration and `p50`/`p95`/`p99`/`max` reporting.
 - Drafting documentation (`README.md`, `ARCHITECTURE.md`, `docs/*.md`, GitHub Actions CI workflow).
 
 ### Verified & Owned by Me

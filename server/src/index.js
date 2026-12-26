@@ -4,6 +4,7 @@ import { getConfig } from './config.js';
 import { connectDb, disconnectDb } from './db/connect.js';
 import { logger } from './logger.js';
 import { ensureAllIndexes, Match } from './models/index.js';
+import { closeRedis, getRedisCommandClient, initRedis } from './redis/client.js';
 import { seedAdminUser } from './services/auth.js';
 import { startCommentaryWorker } from './services/commentary.js';
 import {
@@ -14,8 +15,10 @@ import {
   seedMatches
 } from './services/matches.js';
 import { startPredictionScorer } from './services/predictions.js';
+import { startWicketPushWorker } from './services/push.js';
 import { startSummaryWorker } from './services/summaries.js';
 import { getDemoSimulator } from './simulator/index.js';
+import { SimulatorLeaderElector } from './simulator/leader.js';
 import { attachWebSocketHub } from './ws/hub.js';
 
 async function main() {
@@ -32,6 +35,11 @@ async function main() {
     });
   }
 
+  await initRedis({
+    redisUrl: config.REDIS_URL,
+    multiInstance: config.MULTI_INSTANCE
+  });
+
   const stopPredictionScorer = startPredictionScorer();
   const commentaryWorker = startCommentaryWorker({
     timeoutMs: config.LLM_TIMEOUT_COMMENTARY_MS
@@ -39,9 +47,20 @@ async function main() {
   const stopSummaryWorker = startSummaryWorker({
     timeoutMs: config.LLM_TIMEOUT_ASK_MS
   });
+  const stopPushWorker = startWicketPushWorker();
   const simulator = getDemoSimulator(config.SIMULATOR_INTERVAL_MS);
+  const leaderElector = new SimulatorLeaderElector({
+    mode: config.SIMULATOR_LEADER,
+    redisClient: getRedisCommandClient(),
+    onAcquire: () => {
+      if (config.SIMULATOR_AUTOSTART) simulator.start();
+    },
+    onRelease: () => {
+      simulator.stop();
+    }
+  });
   if (config.SIMULATOR_AUTOSTART) {
-    simulator.start();
+    await leaderElector.start();
   }
 
   const app = createApp();
@@ -60,10 +79,13 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info('Shutting down gracefully', { signal });
+    await leaderElector.stop().catch(() => {});
     simulator.stop();
     stopPredictionScorer();
     commentaryWorker.stop();
     stopSummaryWorker();
+    stopPushWorker();
+    await closeRedis().catch(() => {});
     await wsHub.close().catch((wsErr) => {
       logger.error('Error closing WebSocket hub', {
         error: wsErr instanceof Error ? wsErr.message : String(wsErr)

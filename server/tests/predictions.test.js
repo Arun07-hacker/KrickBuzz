@@ -403,4 +403,13 @@ describe('Predictions & Leaderboard contract + race tests (Phase 4)', () => {
     expect(await OverResult.countDocuments({ matchId: DEMO_MATCH_ID, cycleId: cycle2Id, innings: 1, over: 0 })).toBe(1);
     expect(await Summary.countDocuments({ matchId: DEMO_MATCH_ID, innings: 1 })).toBe(2);
   });
+
+  it('rejects predictions for future innings that have not started yet (400 FUTURE_INNINGS)', async () => {
+    const res = await request(app)
+      .post(`/api/matches/${DEMO_MATCH_ID}/predictions`)
+      .set('Authorization', `Bearer ${fanA.token}`)
+      .send({ innings: 2, over: 0, bucket: '6-10' });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('FUTURE_INNINGS');
+  });
 });

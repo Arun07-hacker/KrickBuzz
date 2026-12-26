@@ -102,6 +102,82 @@ export async function parseGeminiHttpError(res, apiKey = '') {
     : `Gemini API HTTP ${res.status}`;
 }
 
+export async function callGroqText({
+  prompt,
+  systemInstruction,
+  timeoutMs = 3000,
+  jsonMode = false
+}) {
+  const config = getConfig();
+  const apiKey = (config.GROQ_API_KEY || '').trim();
+  if (!apiKey) {
+    const err = new Error('GROQ_API_KEY is not configured');
+    err.code = 'LLM_UNCONFIGURED';
+    throw err;
+  }
+
+  const model = config.GROQ_MODEL || 'llama-3.1-8b-instant';
+  const messages = [];
+  if (systemInstruction) messages.push({ role: 'system', content: systemInstruction });
+  messages.push({ role: 'user', content: prompt });
+
+  const body = {
+    model,
+    messages,
+    temperature: 0.2,
+    ...(jsonMode ? { response_format: { type: 'json_object' } } : {})
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    if (!res.ok) {
+      const msg = await parseGeminiHttpError(res, apiKey);
+      const err = new Error(msg.replace('Gemini API', 'Groq API'));
+      err.code = 'LLM_HTTP_ERROR';
+      err.status = res.status;
+      throw err;
+    }
+    const data = await res.json();
+    const text = String(data?.choices?.[0]?.message?.content || '').trim();
+    if (!text) {
+      const err = new Error('Empty response from Groq API');
+      err.code = 'LLM_EMPTY_RESPONSE';
+      throw err;
+    }
+    return text;
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      const timeoutErr = new Error(`Groq request timed out after ${timeoutMs}ms`);
+      timeoutErr.code = 'LLM_TIMEOUT';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Returns true when either Gemini (not cooling down) or fallback Groq is usable.
+ */
+export function hasAvailableLlmProvider() {
+  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const groqKey = (process.env.GROQ_API_KEY || '').trim();
+  if (geminiKey && !isGeminiCoolingDown()) return true;
+  if (groqKey) return true;
+  return false;
+}
+
 export async function callGeminiText({
   prompt,
   systemInstruction,
@@ -110,14 +186,21 @@ export async function callGeminiText({
 }) {
   const config = getConfig();
   const apiKey = (config.GEMINI_API_KEY || '').trim();
+  const groqKey = (config.GROQ_API_KEY || '').trim();
 
   if (!apiKey) {
+    if (groqKey) {
+      return callGroqText({ prompt, systemInstruction, timeoutMs, jsonMode });
+    }
     const err = new Error('GEMINI_API_KEY is not configured');
     err.code = 'LLM_UNCONFIGURED';
     throw err;
   }
 
   if (isGeminiCoolingDown()) {
+    if (groqKey) {
+      return callGroqText({ prompt, systemInstruction, timeoutMs, jsonMode });
+    }
     const remainingMs = getGeminiCooldownRemainingMs();
     const err = new Error(`Gemini API in HTTP 429 cooldown (${Math.ceil(remainingMs / 1000)}s remaining)`);
     err.code = 'LLM_COOLDOWN';

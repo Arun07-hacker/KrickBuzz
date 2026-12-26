@@ -128,9 +128,15 @@ async function main() {
     `count=${matches.data?.matches?.length ?? 0}`
   );
 
-  // 3. Balls strictly increasing and advancing over time
-  const b1 = await req('/api/matches/demo/balls?since=0');
-  const seqs1 = (b1.data?.balls || []).map((b) => b.seq);
+  // 3. Balls strictly increasing and advancing over time (wait up to 10s for first ball on fresh DB)
+  let b1 = await req('/api/matches/demo/balls?since=0');
+  let seqs1 = (b1.data?.balls || []).map((b) => b.seq);
+  const waitDeadline = Date.now() + 10_000;
+  while (seqs1.length === 0 && Date.now() < waitDeadline) {
+    await wait(500);
+    b1 = await req('/api/matches/demo/balls?since=0');
+    seqs1 = (b1.data?.balls || []).map((b) => b.seq);
+  }
   await wait(3600);
   const b2 = await req('/api/matches/demo/balls?since=0');
   const seqs2 = (b2.data?.balls || []).map((b) => b.seq);

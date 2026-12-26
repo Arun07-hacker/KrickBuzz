@@ -45,10 +45,13 @@ describe('Health, Indexes & Auth contract (Phase 1 - MERN)', () => {
   });
 
   describe('GET /api/health', () => {
-    it('returns 200 with { status: "ok" }', async () => {
+    it('returns 200 with { status: "ok" } and allows Google Fonts in CSP', async () => {
       const res = await request(app).get('/api/health');
       expect(res.status).toBe(200);
       expect(res.body).toEqual({ status: 'ok' });
+      const csp = res.headers['content-security-policy'] || '';
+      expect(csp).toContain('https://fonts.googleapis.com');
+      expect(csp).toContain('https://fonts.gstatic.com');
     });
   });
 
@@ -176,6 +179,66 @@ describe('Health, Indexes & Auth contract (Phase 1 - MERN)', () => {
       expect(res.body.user.role).toBe('admin');
       expect(res.body.user.email).toBe(cfg.ADMIN_EMAIL.toLowerCase());
       expect(res.body.user.passwordHash).toBeUndefined();
+    });
+
+    it('updates seeded admin passwordHash from ADMIN_PASSWORD on every startup', async () => {
+      const prevPw = process.env.ADMIN_PASSWORD;
+      const email = getConfig().ADMIN_EMAIL;
+      try {
+        process.env.ADMIN_PASSWORD = 'SeedPasswordAlpha1!';
+        resetConfigCache();
+        await seedAdminUser();
+        expect(
+          (await request(app).post('/api/auth/login').send({ email, password: 'SeedPasswordAlpha1!' })).status
+        ).toBe(200);
+
+        process.env.ADMIN_PASSWORD = 'SeedPasswordBeta2!';
+        resetConfigCache();
+        await seedAdminUser();
+        expect(
+          (await request(app).post('/api/auth/login').send({ email, password: 'SeedPasswordBeta2!' })).status
+        ).toBe(200);
+        expect(
+          (await request(app).post('/api/auth/login').send({ email, password: 'SeedPasswordAlpha1!' })).status
+        ).toBe(401);
+      } finally {
+        process.env.ADMIN_PASSWORD = prevPw;
+        resetConfigCache();
+        await seedAdminUser();
+      }
+    });
+
+    it('rejects weak/default ADMIN_PASSWORD and MULTI_INSTANCE without REDIS_URL in production', () => {
+      const prevEnv = process.env.NODE_ENV;
+      const prevPw = process.env.ADMIN_PASSWORD;
+      const prevMulti = process.env.MULTI_INSTANCE;
+      const prevRedis = process.env.REDIS_URL;
+
+      try {
+        process.env.NODE_ENV = 'production';
+        process.env.ADMIN_PASSWORD = 'ChangeMeAdmin123!';
+        resetConfigCache();
+        expect(() => getConfig()).toThrow(/Production ADMIN_PASSWORD/i);
+
+        process.env.ADMIN_PASSWORD = 'ValidStrongProdPassword!99';
+        process.env.MULTI_INSTANCE = 'true';
+        delete process.env.REDIS_URL;
+        resetConfigCache();
+        expect(() => getConfig()).toThrow(/REDIS_URL is required/i);
+
+        process.env.REDIS_URL = 'redis://127.0.0.1:6379';
+        resetConfigCache();
+        expect(getConfig().MULTI_INSTANCE).toBe(true);
+      } finally {
+        process.env.NODE_ENV = prevEnv;
+        if (prevPw === undefined) delete process.env.ADMIN_PASSWORD;
+        else process.env.ADMIN_PASSWORD = prevPw;
+        if (prevMulti === undefined) delete process.env.MULTI_INSTANCE;
+        else process.env.MULTI_INSTANCE = prevMulti;
+        if (prevRedis === undefined) delete process.env.REDIS_URL;
+        else process.env.REDIS_URL = prevRedis;
+        resetConfigCache();
+      }
     });
   });
 

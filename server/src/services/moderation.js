@@ -2,7 +2,7 @@ import { z } from 'zod';
 import {
   callGeminiText,
   defaultModerationProvider,
-  isGeminiCoolingDown,
+  hasAvailableLlmProvider,
   withTimeout
 } from '../ai/llm.js';
 import { checkLocalModeration, escapeHtml } from '../config/moderation.js';
@@ -21,19 +21,24 @@ const aiModerationSchema = z.object({
  *   Stage 2: Fast local deterministic filter (abuse, Hinglish abuse, spam, link flood)
  *   Stage 3: LLM moderation returning strict JSON { allowed, reason } with hard timeout
  *
- * Failure policy (FAIL-OPEN after Stage 2):
- * If the AI provider is unconfigured, times out, errors, or returns malformed JSON,
- * we log a warning and ALLOW the message (relying on the deterministic Stage 2 filter).
- * Trade-off: prioritizes keeping live fan chat responsive during LLM outages over
- * catching subtle novel abuse that bypasses the local rules.
+ * Configurable failure policy (`MODERATION_AI_FAIL_MODE`):
+ * - `'local_fallback'` (default): if the AI provider is unconfigured, times out,
+ *   errors, or returns malformed JSON, log a warning and ALLOW the message
+ *   after passing the deterministic Stage 2 local filter (keeps fan chat live).
+ * - `'closed'`: if an AI moderator is configured/expected and fails or times out,
+ *   block the message (HTTP 422) to fail closed during AI outages.
  *
  * @param {string} rawText
  * @param {{
  *   aiModerator?: (text: string, timeoutMs: number) => Promise<unknown>,
- *   timeoutMs?: number
+ *   timeoutMs?: number,
+ *   failMode?: 'local_fallback' | 'closed'
  * }} [options]
  */
 export async function runModerationPipeline(rawText, options = {}) {
+  const failMode =
+    options.failMode ||
+    (process.env.MODERATION_AI_FAIL_MODE === 'closed' ? 'closed' : 'local_fallback');
   // Stage 1: Defensive validation
   if (typeof rawText !== 'string') {
     return { allowed: false, reason: 'Message text must be a string', stage: 'validation', fallback: false };
@@ -66,7 +71,15 @@ export async function runModerationPipeline(rawText, options = {}) {
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
 
   // Avoid unnecessary warning noise when no API key is configured or Gemini is cooling down.
-  if (!options.aiModerator && (!geminiKey || isGeminiCoolingDown())) {
+  if (!options.aiModerator && !hasAvailableLlmProvider()) {
+    if (failMode === 'closed') {
+      return {
+        allowed: false,
+        reason: 'AI moderation service unavailable',
+        stage: 'ai_fail_closed',
+        fallback: true
+      };
+    }
     return { allowed: true, reason: null, stage: 'local_only', fallback: true };
   }
 
@@ -74,9 +87,18 @@ export async function runModerationPipeline(rawText, options = {}) {
     const raw = await withTimeout(aiModerator(text, timeoutMs), timeoutMs, 'Moderation LLM');
     const parsed = aiModerationSchema.safeParse(raw);
     if (!parsed.success) {
-      logger.warn('AI moderation returned invalid shape; failing open after local filter', {
+      logger.warn('AI moderation returned invalid shape; applying fail-safe policy', {
+        failMode,
         issues: parsed.error.issues.length
       });
+      if (failMode === 'closed') {
+        return {
+          allowed: false,
+          reason: 'AI moderation returned an invalid response',
+          stage: 'ai_fail_closed',
+          fallback: true
+        };
+      }
       return { allowed: true, reason: null, stage: 'ai_fallback_allow', fallback: true };
     }
 
@@ -92,10 +114,19 @@ export async function runModerationPipeline(rawText, options = {}) {
     return { allowed: true, reason: null, stage: 'ai', fallback: false };
   } catch (err) {
     if (err?.code !== 'LLM_COOLDOWN') {
-      logger.warn('AI moderation unavailable or timed out; failing open after local filter', {
+      logger.warn('AI moderation unavailable or timed out; applying fail-safe policy', {
+        failMode,
         code: err && typeof err === 'object' ? err.code : undefined,
         error: err instanceof Error ? err.message : String(err)
       });
+    }
+    if (failMode === 'closed') {
+      return {
+        allowed: false,
+        reason: 'AI moderation temporarily unavailable',
+        stage: 'ai_fail_closed',
+        fallback: true
+      };
     }
     return { allowed: true, reason: null, stage: 'ai_fallback_allow', fallback: true };
   }

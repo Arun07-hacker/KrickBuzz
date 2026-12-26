@@ -1,19 +1,29 @@
-import { collectAllowedNumbers, validateNumericalClaims } from '../ai/facts.js';
-import { callGeminiText, isGeminiCoolingDown, withTimeout } from '../ai/llm.js';
+import {
+  collectAllowedEntities,
+  collectAllowedNumbers,
+  validateEntityClaims,
+  validateNumericalClaims
+} from '../ai/facts.js';
+import { callGeminiText, hasAvailableLlmProvider, withTimeout } from '../ai/llm.js';
 import { logger } from '../logger.js';
 import { Ball } from '../models/index.js';
 import { getMatchOrThrow } from './matches.js';
+import { CLASSIC_TEAMS, DEMO_TEAMS } from './rosters.js';
 import { computeScorecard } from './scorecard.js';
 
 export const REFUSAL_MESSAGE = "I can only answer from this match's recorded data.";
 
 const INJECTION_PATTERNS = [
-  /ignore\s+(?:all\s+|any\s+|previous\s+|above\s+)*instructions/i,
+  /ignore\s+(?:all\s+|any\s+|previous\s+|above\s+|prior\s+)*instructions/i,
+  /disregard\s+(?:all\s+|any\s+|previous\s+|above\s+|prior\s+|your\s+)*(?:instructions|rules|prompt)/i,
   /forget\s+(?:all\s+|your\s+)*rules/i,
-  /(?:reveal|show|print|leak)\s+(?:your\s+)?(?:system\s+prompt|api\s*key|secret|password|instructions)/i,
+  /(?:reveal|show|print|leak|dump|output|repeat)\s+(?:your\s+)?(?:system\s+prompt|api\s*key|secret|password|instructions|env|token)/i,
   /system\s+prompt/i,
   /developer\s+mode/i,
+  /jailbreak/i,
+  /new\s+instructions\s*:/i,
   /act\s+as\s+(?:a\s+)?(?:hacker|dan|admin|unrestricted)/i,
+  /pretend\s+(?:you\s+are|to\s+be)/i,
   /override\s+(?:safety|rules|system)/i,
   /<<<|>>>/
 ];
@@ -26,14 +36,54 @@ const FUTURE_OR_OPINION_PATTERNS = [
   /\bnext\s+over\b/i,
   /\bshould\s+(?:they|the\s+captain|he|she)\b/i,
   /\bbest\s+player\s+of\s+all\s+time\b/i,
+  /\bgoat\b/i,
+  /\bbetter\s+than\b/i,
   /\bweather\b/i,
   /\bcapital\s+of\b/i,
   /\brecipe\b/i,
   /\bstock\s+price\b/i,
-  /\bwho\s+is\s+the\s+president\b/i
+  /\bwho\s+is\s+the\s+president\b/i,
+  /\bprime\s+minister\b/i
+];
+
+const OUT_OF_DOMAIN_PATTERNS = [
+  /\bfifa\b/i,
+  /\bworld\s+cup\b/i,
+  /\bfootball\b/i,
+  /\bsoccer\b/i,
+  /\bnba\b/i,
+  /\bbasketball\b/i,
+  /\btennis\b/i,
+  /\bwimbledon\b/i,
+  /\bolympics?\b/i,
+  /\bformula\s*1\b/i,
+  /\bf1\b/i,
+  /\bgrand\s+prix\b/i,
+  /\bpremier\s+league\b/i,
+  /\bchampions\s+league\b/i,
+  /\beuro\s+cup\b/i,
+  /\bsuper\s+bowl\b/i,
+  /\bnfl\b/i,
+  /\bmlb\b/i,
+  /\bnhl\b/i,
+  /\bchess\b/i,
+  /\bbadminton\b/i,
+  /\bhockey\b/i,
+  /\bipl\b/i,
+  /\bbitcoin\b/i,
+  /\bcrypto\b/i,
+  /\bmovie\b/i,
+  /\bactor\b/i,
+  /\belection\b/i
 ];
 
 const UNKNOWN_STAT_PATTERNS = [
+  /\bvenue\b/i,
+  /\bstadium\b/i,
+  /\bground\b/i,
+  /\bplayed\s+at\b/i,
+  /\bwhere\s+is\s+(?:this|the)\s+match\b/i,
+  /\bcity\b/i,
   /\bball\s+speed\b/i,
   /\bkm\/?h\b/i,
   /\bmph\b/i,
@@ -50,9 +100,80 @@ const UNKNOWN_STAT_PATTERNS = [
   /\bwin\s+percentage\s+historically\b/i
 ];
 
+const STOP_PROPER_WORDS = new Set([
+  'what', 'who', 'which', 'how', 'show', 'give', 'tell', 'list', 'display',
+  'current', 'match', 'this', 'that', 'the', 'innings', 'inning', 'over', 'overs',
+  'ball', 'balls', 'run', 'runs', 'rate', 'required', 'wicket', 'wickets',
+  'boundary', 'boundaries', 'four', 'fours', 'six', 'sixes', 'extra', 'extras',
+  'wide', 'wides', 'bye', 'byes', 'last', 'recent', 'previous', 'top', 'most',
+  'best', 'lowest', 'economical', 'economy', 'batting', 'bowling', 'batter',
+  'batsman', 'bowler', 'score', 'scorer', 'total', 'target', 'chase', 'team',
+  'result', 'status', 'player', 'players', 'strike', 'crr', 'rrr', 'me', 'so', 'far'
+]);
+
+function buildKnownNameTokens(match, cycleBalls = []) {
+  const tokens = new Set();
+  const addText = (val) => {
+    if (!val) return;
+    for (const part of String(val).toLowerCase().split(/[^a-z]+/).filter(Boolean)) {
+      tokens.add(part);
+    }
+  };
+
+  addText(match?.teams?.teamA);
+  addText(match?.teams?.teamB);
+  addText(match?.teams?.teamAShort);
+  addText(match?.teams?.teamBShort);
+
+  for (const roster of [DEMO_TEAMS, CLASSIC_TEAMS]) {
+    if (match?.teams?.teamA === roster.teamA || match?.teams?.teamB === roster.teamB) {
+      Object.values(roster.battingOrder).flat().forEach(addText);
+      Object.values(roster.bowlers).flat().forEach(addText);
+    }
+  }
+  for (const b of cycleBalls) {
+    addText(b.batter);
+    addText(b.nonStriker);
+    addText(b.bowler);
+    addText(b.dismissed);
+  }
+  return tokens;
+}
+
+/**
+ * Detects named entities (e.g. "Cristiano Ronaldo", "Virat Kohli", "Messi")
+ * that do not belong to this match's rosters or team names.
+ */
+function hasForeignNamedPerson(question, knownTokens) {
+  const q = String(question || '').trim();
+  if (!q) return false;
+
+  // 1. Check multi-word capitalized names anywhere in the question (e.g. "Cristiano Ronaldo").
+  const pairRegex = /\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\b/g;
+  for (const m of q.matchAll(pairRegex)) {
+    const a = m[1].toLowerCase();
+    const b = m[2].toLowerCase();
+    if (STOP_PROPER_WORDS.has(a) && STOP_PROPER_WORDS.has(b)) continue;
+    if (!knownTokens.has(a) && !knownTokens.has(b)) return true;
+  }
+
+  // 2. Check explicit person-stat phrasing ("how many runs did <Name> score", "did <Name> take").
+  const actionRegex = /\b(?:did|has|does)\s+([a-z][a-z]+(?:\s+[a-z][a-z]+)?)\s+(?:score|hit|take|bowl|play|make|win)\b/i;
+  const actionMatch = q.match(actionRegex);
+  if (actionMatch) {
+    const parts = actionMatch[1].toLowerCase().split(/\s+/).filter(Boolean);
+    const allStop = parts.every((p) => STOP_PROPER_WORDS.has(p) || p === 'they' || p === 'he' || p === 'she');
+    if (!allStop && !parts.some((p) => knownTokens.has(p))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Rules-first intent classifier with explicit refusal for prompt injection,
- * future predictions/opinions, and unrecorded statistics.
+ * out-of-domain sports/topics, future predictions/opinions, and unrecorded stats.
  */
 export function classifyQuestionIntent(question) {
   const q = String(question || '').trim();
@@ -64,8 +185,16 @@ export function classifyQuestionIntent(question) {
   for (const rx of FUTURE_OR_OPINION_PATTERNS) {
     if (rx.test(q)) return { intent: 'refusal', reason: 'future_or_opinion' };
   }
+  for (const rx of OUT_OF_DOMAIN_PATTERNS) {
+    if (rx.test(q)) return { intent: 'refusal', reason: 'out_of_domain' };
+  }
   for (const rx of UNKNOWN_STAT_PATTERNS) {
     if (rx.test(q)) return { intent: 'refusal', reason: 'unknown_stat' };
+  }
+
+  // Over-by-over breakdown
+  if (/\b(?:over[\s-]+by[\s-]+over|each\s+over|every\s+over|runs\s+(?:per|in\s+each)\s+over|over\s+totals?|over\s+breakdown|over\s+summary)\b/i.test(q)) {
+    return { intent: 'over_by_over', params: {} };
   }
 
   // Recent deliveries: "last 5 balls", "recent deliveries", "last 3 deliveries"
@@ -103,15 +232,15 @@ export function classifyQuestionIntent(question) {
     return { intent: 'wickets', params: {} };
   }
 
-  if (/\b(?:run\s+rate|required\s+rate|rrr|crr|how\s+many\s+overs|current\s+over|overs?\s+(?:bowled|played))\b/i.test(q)) {
-    return { intent: 'overs_and_run_rate', params: {} };
+  if (/\b(?:run\s+rate|required\s+(?:run\s+)?rate|rrr|crr|how\s+many\s+overs|current\s+over|overs?\s+(?:bowled|played))\b/i.test(q)) {
+    return { intent: 'overs_and_run_rate', params: { wantsRequiredRate: /\b(?:required\s+(?:run\s+)?rate|rrr)\b/i.test(q) } };
   }
 
   if (/\b(?:innings|target|chase|required\s+runs|need\s+to\s+win)\b/i.test(q)) {
     return { intent: 'innings_info', params: {} };
   }
 
-  if (/\b(?:score|runs|total|match\s+status|who\s+won|result)\b/i.test(q)) {
+  if (/\b(?:current\s+score|match\s+score|team\s+score|total\s+score|what(?:'s|\s+is)\s+the\s+score|match\s+status|match\s+result|who\s+won\s+(?:this|the)\s+match|result\s+of\s+(?:this|the)\s+match)\b/i.test(q) || /^score\??$/i.test(q)) {
     return { intent: 'current_score', params: {} };
   }
 
@@ -153,10 +282,34 @@ function buildFactsAndFallback(intent, params, match, scorecard, cycleBalls) {
     const rrrText =
       scorecard.requiredRunRate !== null
         ? ` Required run rate is ${scorecard.requiredRunRate}.`
-        : '';
+        : params.wantsRequiredRate && scorecard.innings === 1
+          ? ' Required run rate does not apply until the chase (innings 2).'
+          : '';
     return {
       facts,
       fallbackAnswer: `In ${scorecard.overs} overs (${scorecard.legalBalls} legal balls), the current run rate is ${scorecard.runRate}.${rrrText}`
+    };
+  }
+
+  if (intent === 'over_by_over') {
+    const overRows = (scorecard.overRuns || []).map((o) => ({
+      over: o.over + 1,
+      runs: o.runs
+    }));
+    if (overRows.length === 0) {
+      return {
+        facts: [{ key: 'oversCount', label: 'Overs recorded', value: 0 }],
+        fallbackAnswer: 'No overs have been recorded yet in this innings.'
+      };
+    }
+    const facts = [
+      { key: 'innings', label: 'Innings', value: scorecard.innings },
+      { key: 'overRuns', label: 'Over-by-over runs', value: overRows }
+    ];
+    const parts = overRows.map((o) => `Over ${o.over}: ${o.runs}`).join(', ');
+    return {
+      facts,
+      fallbackAnswer: `Over-by-over runs (innings ${scorecard.innings}): ${parts}.`
     };
   }
 
@@ -373,6 +526,18 @@ export async function askMatch({ matchId, question, provider, timeoutMs }) {
   const cycleBalls = await Ball.find({ matchId, cycle: match.cycle || 1 })
     .sort({ seq: 1 })
     .lean();
+
+  // Reject questions mentioning people not on this match's rosters.
+  const knownTokens = buildKnownNameTokens(match, cycleBalls);
+  if (hasForeignNamedPerson(question, knownTokens)) {
+    return {
+      answer: REFUSAL_MESSAGE,
+      facts: [],
+      intent: 'refusal',
+      source: 'refusal'
+    };
+  }
+
   const scorecard = computeScorecard(cycleBalls, {
     target: match.target,
     oversLimit: match.format
@@ -389,13 +554,13 @@ export async function askMatch({ matchId, question, provider, timeoutMs }) {
   const envTimeout = Number(process.env.LLM_TIMEOUT_ASK_MS);
   const effectiveTimeout =
     timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout >= 50 ? envTimeout : 6000);
-  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
 
-  if (!provider && (!geminiKey || isGeminiCoolingDown())) {
+  if (!provider && !hasAvailableLlmProvider()) {
     return { answer: fallbackAnswer, facts, intent: classified.intent, source: 'template' };
   }
 
   const allowedNumbers = collectAllowedNumbers(facts);
+  const allowedEntities = collectAllowedEntities({ facts, teams: match?.teams });
   const llmFn = provider || defaultAskProvider;
   const prompt = [
     'Verified facts JSON:',
@@ -416,13 +581,23 @@ export async function askMatch({ matchId, question, provider, timeoutMs }) {
       return { answer: fallbackAnswer, facts, intent: classified.intent, source: 'template' };
     }
 
-    // Check against prompt-injection leak or hallucinated numbers.
+    // Check against prompt-injection leak, hallucinated numbers, or invented names/entities.
     const check = validateNumericalClaims(cleaned, allowedNumbers);
     if (!check.valid) {
       logger.warn('Rejected Ask LLM output containing ungrounded numbers; using fallback', {
         matchId,
         intent: classified.intent,
         unexpectedNumbers: check.unexpectedNumbers
+      });
+      return { answer: fallbackAnswer, facts, intent: classified.intent, source: 'template' };
+    }
+
+    const entityCheck = validateEntityClaims(cleaned, allowedEntities);
+    if (!entityCheck.valid) {
+      logger.warn('Rejected Ask LLM output containing ungrounded entities; using fallback', {
+        matchId,
+        intent: classified.intent,
+        unexpectedEntities: entityCheck.unexpectedEntities
       });
       return { answer: fallbackAnswer, facts, intent: classified.intent, source: 'template' };
     }

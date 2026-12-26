@@ -55,7 +55,10 @@ export function createAuthRouter() {
   });
 
   router.post('/login', validateBody(loginSchema), async (req, res, next) => {
-    const retryAfter = Math.max(failedByIpEmail.getRetryAfter(req), failedByIp.getRetryAfter(req));
+    const retryAfter = Math.max(
+      await failedByIpEmail.getRetryAfter(req),
+      await failedByIp.getRetryAfter(req)
+    );
     if (retryAfter > 0) {
       res.set('Retry-After', String(retryAfter));
       res.status(429).json({
@@ -71,8 +74,8 @@ export function createAuthRouter() {
       res.status(200).json(result);
     } catch (err) {
       if (err instanceof AppError && err.statusCode === 401) {
-        failedByIpEmail.recordFailure(req);
-        failedByIp.recordFailure(req);
+        await failedByIpEmail.recordFailure(req);
+        await failedByIp.recordFailure(req);
       }
       next(err);
     }

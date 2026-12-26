@@ -1,5 +1,10 @@
-import { collectAllowedNumbers, validateNumericalClaims } from '../ai/facts.js';
-import { callGeminiText, isGeminiCoolingDown, withTimeout } from '../ai/llm.js';
+import {
+  collectAllowedEntities,
+  collectAllowedNumbers,
+  validateEntityClaims,
+  validateNumericalClaims
+} from '../ai/facts.js';
+import { callGeminiText, hasAvailableLlmProvider, withTimeout } from '../ai/llm.js';
 import { isDuplicateKeyError } from '../errors.js';
 import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
@@ -122,8 +127,9 @@ export async function generateInningsSummary({
     timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout >= 50 ? envTimeout : 6000);
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
 
-  if ((provider || geminiKey) && (provider || !isGeminiCoolingDown())) {
+  if (provider || hasAvailableLlmProvider()) {
     const allowedNumbers = collectAllowedNumbers({ facts, highlights });
+    const allowedEntities = collectAllowedEntities({ facts, highlights, teams: match?.teams });
     const llmFn = provider || defaultSummaryProvider;
     try {
       const raw = await withTimeout(
@@ -137,7 +143,11 @@ export async function generateInningsSummary({
         'Summary LLM'
       );
       const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
-      if (cleaned && validateNumericalClaims(cleaned, allowedNumbers).valid) {
+      if (
+        cleaned &&
+        validateNumericalClaims(cleaned, allowedNumbers).valid &&
+        validateEntityClaims(cleaned, allowedEntities).valid
+      ) {
         text = cleaned;
         source = 'ai';
       }

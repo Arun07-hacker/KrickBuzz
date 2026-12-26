@@ -2,7 +2,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
 import { Match } from '../models/index.js';
-import { getBallsBatchSince, REPLAY_BATCH_SIZE } from '../services/matches.js';
+import { getBallsBatchSince, getRecentBalls, REPLAY_BATCH_SIZE } from '../services/matches.js';
 
 export const WS_CLOSE_BAD_REQUEST = 4000;
 export const WS_CLOSE_UNKNOWN_MATCH = 4004;
@@ -13,6 +13,7 @@ const DEFAULT_MAX_BUFFERED_AMOUNT = 1024 * 1024; // 1 MiB (live broadcast limit)
 const DEFAULT_REPLAY_HIGH_WATER_MARK = 256 * 1024; // 256 KiB (replay drain pause threshold)
 const DEFAULT_REPLAY_DRAIN_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BUFFER_ITEMS = 1000;
+const DEFAULT_RECENT_COUNT = 20;
 
 /**
  * Parses `since` query parameter: non-integers, negative values, or missing
@@ -94,12 +95,18 @@ export class MatchWebSocketHub {
     this.replayDrainTimeoutMs = options.replayDrainTimeoutMs ?? DEFAULT_REPLAY_DRAIN_TIMEOUT_MS;
     this.maxBufferItems = options.maxBufferItems ?? DEFAULT_MAX_BUFFER_ITEMS;
     this.replayBatchSize = options.replayBatchSize ?? REPLAY_BATCH_SIZE;
+    this.defaultRecentCount = options.defaultRecentCount ?? DEFAULT_RECENT_COUNT;
     this.matchExists = options.matchExists || defaultMatchExists;
     this.fetchBallsBatchSince =
       options.fetchBallsBatchSince ||
       (options.fetchBallsSince
         ? async (matchId, since) => options.fetchBallsSince(matchId, since)
         : defaultFetchBallsBatchSince);
+    this.fetchRecentBalls =
+      options.fetchRecentBalls ||
+      (options.fetchBallsSince
+        ? async (matchId, count) => (await options.fetchBallsSince(matchId, 0)).slice(-count)
+        : getRecentBalls);
     this.usingSingleShotReplay = Boolean(options.fetchBallsSince && !options.fetchBallsBatchSince);
     this.events = options.events || matchEvents;
 
@@ -142,8 +149,12 @@ export class MatchWebSocketHub {
         ...(source ? { source } : {})
       });
     };
-    this._onLeaderboard = ({ matchId, leaderboard }) => {
-      this.broadcastEvent(matchId, { type: 'leaderboard', leaderboard });
+    this._onLeaderboard = ({ matchId, cycleId, leaderboard }) => {
+      this.broadcastEvent(matchId, {
+        type: 'leaderboard',
+        ...(cycleId ? { cycleId } : {}),
+        leaderboard
+      });
     };
     this._onChat = ({ matchId, message }) => {
       this.broadcastEvent(matchId, { type: 'chat', message });
@@ -334,14 +345,14 @@ export class MatchWebSocketHub {
   async #handleConnection(ws, req) {
     let matchId = '';
     let since = 0;
-    let liveOnly = true;
+    let sinceOmitted = false;
 
     try {
       const url = new URL(req.url || '/', 'http://localhost');
       matchId = (url.searchParams.get('matchId') || '').trim();
-      // since omitted = live only (skip DB history replay).
-      liveOnly = !url.searchParams.has('since');
-      since = liveOnly ? 0 : parseSinceParam(url.searchParams.get('since'));
+      // since omitted = send most recent 20 balls ascending, then go live.
+      sinceOmitted = !url.searchParams.has('since');
+      since = sinceOmitted ? 0 : parseSinceParam(url.searchParams.get('since'));
     } catch {
       ws.close(WS_CLOSE_BAD_REQUEST, 'Invalid WebSocket URL');
       return;
@@ -393,10 +404,26 @@ export class MatchWebSocketHub {
       // so a trickling slow consumer cannot reset the timeout indefinitely.
       const replayDeadline = Date.now() + this.replayDrainTimeoutMs;
 
-      // Step 3 & 4: Stream missed balls in bounded cursor batches of 500
-      // (skipped when `since` was omitted -> live only), waiting for socket
-      // drain instead of killing healthy clients during large replays.
-      if (!liveOnly) {
+      // Step 3 & 4: If `since` was omitted, send the most recent 20 balls ascending;
+      // otherwise stream all balls with seq > since in bounded cursor batches of 500.
+      if (sinceOmitted) {
+        const recent = await this.fetchRecentBalls(matchId, this.defaultRecentCount);
+        if (client.closed || ws.readyState !== WebSocket.OPEN) {
+          this.#removeClient(client);
+          return;
+        }
+        for (const ball of recent || []) {
+          if (client.closed || ws.readyState !== WebSocket.OPEN) {
+            this.#removeClient(client);
+            return;
+          }
+          if (typeof ball.seq !== 'number' || ball.seq <= client.lastSentSeq) continue;
+          const ballTs = ball.createdAt ? new Date(ball.createdAt).getTime() : Date.now();
+          const payload = serializeBallMessage(ball, Number.isFinite(ballTs) ? ballTs : Date.now());
+          if (!(await this.#sendReplayWithBackpressure(client, payload, replayDeadline))) return;
+          client.lastSentSeq = ball.seq;
+        }
+      } else {
         let cursor = since;
         while (true) {
           if (client.closed || ws.readyState !== WebSocket.OPEN) {

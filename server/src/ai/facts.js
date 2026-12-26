@@ -90,3 +90,69 @@ export function validateNumericalClaims(text, allowedNumbers) {
     unexpectedNumbers
   };
 }
+
+const ENTITY_STOP_WORDS = new Set([
+  'the', 'a', 'an', 'in', 'on', 'at', 'of', 'for', 'to', 'and', 'or', 'is', 'are',
+  'was', 'were', 'with', 'from', 'by', 'off', 'as', 'it', 'its', 'that', 'this',
+  'what', 'wow', 'oh', 'great', 'good', 'big', 'huge', 'massive', 'solid', 'tight',
+  'well', 'nice', 'smart', 'brilliant', 'classic', 'crucial', 'dot', 'single',
+  'double', 'triple', 'boundary', 'four', 'six', 'wicket', 'out', 'caught',
+  'bowled', 'lbw', 'wide', 'no', 'ball', 'noball', 'bye', 'legbye', 'extra',
+  'extras', 'over', 'overs', 'run', 'runs', 'rate', 'required', 'current', 'total',
+  'target', 'chase', 'innings', 'match', 'batting', 'bowling', 'batter', 'bowler',
+  'powerplay', 'super', 'top', 'scorer', 'best', 'most', 'economical', 'economy',
+  'last', 'deliveries', 'delivery', 'taken', 'conceded', 'scored', 'needed',
+  'remaining', 'finished', 'closed', 'ended', 'summary', 'first', 'second',
+  'western', 'southern', 'northern', 'coastal'
+]);
+
+/**
+ * Recursively collects lowercase alphabetic name tokens from verified match facts
+ * and team/player names so LLM outputs cannot invent people or teams.
+ */
+export function collectAllowedEntities(input, target = new Set()) {
+  if (input === null || input === undefined) return target;
+
+  if (typeof input === 'string') {
+    for (const tok of input.toLowerCase().split(/[^a-z]+/).filter(Boolean)) {
+      if (tok.length >= 2) target.add(tok);
+    }
+    return target;
+  }
+
+  if (Array.isArray(input)) {
+    for (const item of input) collectAllowedEntities(item, target);
+    return target;
+  }
+
+  if (typeof input === 'object') {
+    for (const val of Object.values(input)) collectAllowedEntities(val, target);
+    return target;
+  }
+
+  return target;
+}
+
+/**
+ * Rejects multi-word capitalized proper names (e.g. "Virat Kohli", "Eden Gardens")
+ * appearing in LLM text when neither token exists in `allowedEntities`.
+ */
+export function validateEntityClaims(text, allowedEntities) {
+  if (typeof text !== 'string' || !text) return { valid: true, unexpectedEntities: [] };
+  const unexpectedEntities = [];
+  const pairRegex = /\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\b/g;
+
+  for (const m of text.matchAll(pairRegex)) {
+    const a = m[1].toLowerCase();
+    const b = m[2].toLowerCase();
+    if (ENTITY_STOP_WORDS.has(a) && ENTITY_STOP_WORDS.has(b)) continue;
+    if (!allowedEntities.has(a) && !allowedEntities.has(b)) {
+      unexpectedEntities.push(m[0]);
+    }
+  }
+
+  return {
+    valid: unexpectedEntities.length === 0,
+    unexpectedEntities
+  };
+}

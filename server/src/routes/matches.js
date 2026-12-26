@@ -18,9 +18,13 @@ const ballsQuerySchema = z.object({
   since: z
     .string()
     .optional()
-    .transform((v) => (v === undefined || v === '' ? '0' : v))
-    .refine((v) => /^\d+$/.test(v), { message: 'since must be a non-negative integer' })
-    .transform((v) => Number.parseInt(v, 10)),
+    .transform((v) => {
+      if (typeof v !== 'string') return 0;
+      const trimmed = v.trim();
+      if (!/^\d+$/.test(trimmed)) return 0;
+      const parsed = Number.parseInt(trimmed, 10);
+      return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+    }),
   limit: z
     .string()
     .optional()

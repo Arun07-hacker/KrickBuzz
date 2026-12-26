@@ -461,3 +461,14 @@ export async function getBallsSince(matchId, since = 0, limit = MAX_BALLS_LIMIT)
   const safeLimit = Math.max(1, Math.min(MAX_BALLS_LIMIT, Math.floor(limit)));
   return getBallsBatchSince(matchId, since, safeLimit);
 }
+
+/**
+ * Returns the most recent `count` deliveries ordered ascending by seq.
+ * Used when a WebSocket client connects with `since` omitted.
+ */
+export async function getRecentBalls(matchId, count = 20) {
+  const safeLimit = Math.max(1, Math.min(MAX_BALLS_LIMIT, Math.floor(count)));
+  const docs = await Ball.find({ matchId }).sort({ seq: -1 }).limit(safeLimit).lean();
+  docs.reverse();
+  return docs.map(serializeBall);
+}

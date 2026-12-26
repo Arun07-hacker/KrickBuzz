@@ -13,6 +13,7 @@ import { chatRouter } from './routes/chat.js';
 import { healthRouter } from './routes/health.js';
 import { matchesRouter } from './routes/matches.js';
 import { predictionsRouter } from './routes/predictions.js';
+import { pushRouter } from './routes/push.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CLIENT_DIST = path.resolve(__dirname, '../../client/dist');
@@ -34,10 +35,10 @@ export function createApp(options = {}) {
         directives: {
           defaultSrc: ["'self'"],
           scriptSrc: ["'self'"],
-          styleSrc: ["'self'", "'unsafe-inline'"],
+          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
           imgSrc: ["'self'", 'data:', 'blob:'],
           connectSrc: ["'self'", 'ws:', 'wss:'],
-          fontSrc: ["'self'", 'data:'],
+          fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
           objectSrc: ["'none'"],
           upgradeInsecureRequests: null
         }
@@ -90,6 +91,7 @@ export function createApp(options = {}) {
     res.status(200).json({ serverTs: Date.now() });
   });
   app.use('/api/auth', authRouter);
+  app.use('/api/push', pushRouter);
   app.use('/api/matches', matchesRouter);
   app.use('/api/matches/:id', predictionsRouter);
   app.use('/api/matches/:id', chatRouter);

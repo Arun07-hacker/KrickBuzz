@@ -1,6 +1,12 @@
-import { collectAllowedNumbers, validateNumericalClaims } from '../ai/facts.js';
+import {
+  collectAllowedEntities,
+  collectAllowedNumbers,
+  validateEntityClaims,
+  validateNumericalClaims
+} from '../ai/facts.js';
 import {
   callGeminiText,
+  hasAvailableLlmProvider,
   isGeminiCoolingDown,
   resetGeminiCooldown,
   triggerGeminiCooldown,
@@ -125,9 +131,7 @@ export async function generateCommentaryLine({
   const envTimeout = Number(process.env.LLM_TIMEOUT_COMMENTARY_MS);
   const effectiveTimeout =
     timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout >= 50 ? envTimeout : 3000);
-  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
-
-  if (!provider && !geminiKey) {
+  if (!provider && !hasAvailableLlmProvider()) {
     return { text: template, lang: safeLang, source: 'template', reason: 'no_api_key' };
   }
 
@@ -144,6 +148,7 @@ export async function generateCommentaryLine({
     ...(score ? { score: `${score.runs}/${score.wickets}`, overs: score.overs } : {})
   };
   const allowedNumbers = collectAllowedNumbers(factData);
+  const allowedEntities = collectAllowedEntities(factData);
   const prompt = `Write one line of cricket commentary in ${LANG_LABELS[safeLang]} strictly from these facts:\n${JSON.stringify(factData)}`;
 
   const llmFn = provider || defaultCommentaryProvider;
@@ -170,6 +175,20 @@ export async function generateCommentaryLine({
         lang: safeLang,
         source: 'template',
         reason: 'invalid_numbers'
+      };
+    }
+
+    const entityCheck = validateEntityClaims(cleaned, allowedEntities);
+    if (!entityCheck.valid) {
+      logger.warn('Rejected AI commentary with unexpected entities; using template', {
+        seq: ball.seq,
+        unexpectedEntities: entityCheck.unexpectedEntities
+      });
+      return {
+        text: template,
+        lang: safeLang,
+        source: 'template',
+        reason: 'invalid_entities'
       };
     }
 
@@ -224,11 +243,50 @@ function recordQueue429(state, explicitCooldownMs, meta = {}) {
 }
 
 /**
+ * Token-bucket budget for live AI commentary.
+ * Prioritises wickets, sixes, and fours by reserving a small portion of
+ * tokens so routine balls never starve high-impact deliveries.
+ */
+export class CommentaryBudget {
+  constructor(perMinute = 12, nowFn = () => Date.now()) {
+    this.capacity = Math.max(0, Number(perMinute) || 0);
+    this.reserveForKeyMoments = this.capacity >= 3 ? Math.min(3, Math.floor(this.capacity / 3)) : 0;
+    this.tokens = this.capacity;
+    this.nowFn = nowFn;
+    this.lastRefillMs = this.nowFn();
+  }
+
+  #refill() {
+    if (this.capacity <= 0) {
+      this.tokens = 0;
+      return;
+    }
+    const now = this.nowFn();
+    const elapsedMs = Math.max(0, now - this.lastRefillMs);
+    if (elapsedMs > 0) {
+      this.tokens = Math.min(this.capacity, this.tokens + (elapsedMs * this.capacity) / 60_000);
+      this.lastRefillMs = now;
+    }
+  }
+
+  tryConsume(isKeyMoment) {
+    if (this.capacity <= 0) return false;
+    this.#refill();
+    const minRequired = isKeyMoment ? 1 : 1 + this.reserveForKeyMoments;
+    if (this.tokens >= minRequired) {
+      this.tokens -= 1;
+      return true;
+    }
+    return false;
+  }
+}
+
+/**
  * Bounded-concurrency, bounded-queue async worker for ball commentary.
  * Prevents slow LLM calls from starving later deliveries or growing memory
  * unboundedly under load. Dropped jobs fall back immediately to templates.
  * Also shares the global Gemini HTTP 429 circuit breaker with exponential
- * backoff so free-tier quota exhaustion never spams the provider or logs.
+ * backoff and logs an hourly AI-vs-template counter.
  */
 export class CommentaryQueue {
   constructor(options = {}) {
@@ -242,6 +300,29 @@ export class CommentaryQueue {
     this.events = options.events || matchEvents;
     this.queue = [];
     this.active = 0;
+    this.stats = {
+      hourStartMs: Date.now(),
+      ai: 0,
+      template: 0
+    };
+  }
+
+  #recordSource(source) {
+    const now = Date.now();
+    if (now - this.stats.hourStartMs >= 3_600_000) {
+      logger.info('Commentary hourly stats', {
+        windowStart: new Date(this.stats.hourStartMs).toISOString(),
+        ai: this.stats.ai,
+        template: this.stats.template
+      });
+      this.stats = { hourStartMs: now, ai: 0, template: 0 };
+    }
+    if (source === 'ai') this.stats.ai += 1;
+    else this.stats.template += 1;
+  }
+
+  getStats() {
+    return { ...this.stats };
   }
 
   emitTemplate({ matchId, ball, score = null, lang = 'en', reason = 'routine_ball' }) {
@@ -251,7 +332,7 @@ export class CommentaryQueue {
   }
 
   enqueue({ matchId, ball, score = null, lang = 'en' }) {
-    if (isCooldownActive(this.cooldownState)) {
+    if (isCooldownActive(this.cooldownState) && !(process.env.GROQ_API_KEY || '').trim()) {
       return this.emitTemplate({ matchId, ball, score, lang, reason: 'rate_limit_cooldown' });
     }
 
@@ -301,6 +382,7 @@ export class CommentaryQueue {
   }
 
   async #finalize(matchId, seq, lang, text, source) {
+    this.#recordSource(source);
     try {
       await this.persistFn({ matchId, seq, lang, text });
     } catch (err) {
@@ -340,7 +422,7 @@ export async function getOrGenerateCommentary({
     return { seq, lang: safeLang, text: cachedText, source: 'cache', cached: true };
   }
 
-  if (isGeminiCoolingDown()) {
+  if (isGeminiCoolingDown() && !(process.env.GROQ_API_KEY || '').trim()) {
     return {
       seq,
       lang: safeLang,
@@ -372,14 +454,25 @@ export async function getOrGenerateCommentary({
 export function startCommentaryWorker(options = {}) {
   const events = options.events || matchEvents;
   const worker = new CommentaryQueue(options);
-  const keyMomentsOnly = options.keyMomentsOnly ?? true;
+  const envKeyMoments = process.env.COMMENTARY_KEY_MOMENTS_ONLY === 'true';
+  const keyMomentsOnly = options.keyMomentsOnly ?? envKeyMoments;
+  const envPerMinute = Number(process.env.COMMENTARY_AI_PER_MINUTE);
+  const perMinute =
+    options.aiPerMinute ??
+    (Number.isFinite(envPerMinute) && envPerMinute >= 0 ? envPerMinute : 12);
+  const budget = new CommentaryBudget(perMinute, options.nowFn);
 
   const onBall = ({ matchId, ball, scorecard }) => {
     const score = scorecard
       ? { runs: scorecard.runs, wickets: scorecard.wickets, overs: scorecard.overs }
       : null;
-    if (keyMomentsOnly && !isKeyMomentBall(ball)) {
+    const keyMoment = isKeyMomentBall(ball);
+    if (keyMomentsOnly && !keyMoment) {
       worker.emitTemplate({ matchId, ball, score, lang: 'en', reason: 'routine_ball' });
+      return;
+    }
+    if (!budget.tryConsume(keyMoment)) {
+      worker.emitTemplate({ matchId, ball, score, lang: 'en', reason: 'budget_exhausted' });
       return;
     }
     worker.enqueue({ matchId, ball, score, lang: 'en' });
@@ -388,6 +481,7 @@ export function startCommentaryWorker(options = {}) {
   events.on('ball', onBall);
   return {
     queue: worker,
+    budget,
     stop: () => events.off('ball', onBall)
   };
 }

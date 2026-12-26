@@ -92,10 +92,14 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
     }
   });
 
-  it('GET /api/matches/:id/balls enforces 404 unknown match and 400 invalid since', async () => {
+  it('GET /api/matches/:id/balls enforces 404 unknown match and coerces invalid since to 0', async () => {
     expect((await request(app).get('/api/matches/does-not-exist/balls')).status).toBe(404);
-    expect((await request(app).get('/api/matches/demo/balls?since=-1')).status).toBe(400);
-    expect((await request(app).get('/api/matches/demo/balls?since=abc')).status).toBe(400);
+    const negRes = await request(app).get('/api/matches/classic-1/balls?since=-1');
+    expect(negRes.status).toBe(200);
+    expect(negRes.body.balls.length).toBe(13);
+    const nanRes = await request(app).get('/api/matches/classic-1/balls?since=abc');
+    expect(nanRes.status).toBe(200);
+    expect(nanRes.body.balls.length).toBe(13);
     expect((await request(app).get('/api/matches/classic-1/balls?since=0')).body.balls.length).toBe(13);
   });
 
@@ -586,5 +590,13 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
     const limited = await request(app).get(`/api/matches/${capMatchId}/balls?since=0&limit=3`);
     expect(limited.status).toBe(200);
     expect(limited.body.balls.map((b) => b.seq)).toEqual([1, 2, 3]);
+
+    // Non-integer or negative `since` coerces safely to 0 (matching WebSocket hub).
+    const badSince = await request(app).get(`/api/matches/${capMatchId}/balls?since=abc&limit=3`);
+    expect(badSince.status).toBe(200);
+    expect(badSince.body.balls.map((b) => b.seq)).toEqual([1, 2, 3]);
+    const negSince = await request(app).get(`/api/matches/${capMatchId}/balls?since=-5&limit=3`);
+    expect(negSince.status).toBe(200);
+    expect(negSince.body.balls.map((b) => b.seq)).toEqual([1, 2, 3]);
   });
 });

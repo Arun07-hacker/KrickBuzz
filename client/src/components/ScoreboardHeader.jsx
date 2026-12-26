@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { getBallChip } from '../utils/ballFormat.js';
 import PressureMeter from './PressureMeter.jsx';
+import PushToggle from './PushToggle.jsx';
 
 const STATUS_LABEL = {
   connected: 'Live',
@@ -109,6 +110,7 @@ export default function ScoreboardHeader({
         </div>
 
         <div className="topbar-actions">
+          <PushToggle matchId={activeMatchId} />
           <button
             type="button"
             className="icon-btn"

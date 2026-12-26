@@ -162,6 +162,7 @@ describe('WebSocket hub unit tests (Phase 3)', () => {
     const hub = attachWebSocketHub(server, {
       events,
       matchExists: async () => true,
+      fetchRecentBalls: async () => [],
       heartbeatIntervalMs: 60_000
     });
 
@@ -201,9 +202,10 @@ describe('WebSocket hub unit tests (Phase 3)', () => {
     }
   });
 
-  it('omitting since sends NO history and streams only live balls (since omitted = live only)', async () => {
+  it('omitting since sends the most recent 20 balls in order, then live balls without dupes', async () => {
     const events = new EventEmitter();
-    let replayCalls = 0;
+    const recentBalls = Array.from({ length: 25 }, (_, i) => makeBall(i + 1));
+    let recentCalls = 0;
     let existsResolve;
     const existsGate = new Promise((resolve) => {
       existsResolve = resolve;
@@ -221,28 +223,37 @@ describe('WebSocket hub unit tests (Phase 3)', () => {
         await existsGate;
         return id === 'demo';
       },
-      fetchBallsSince: async () => {
-        replayCalls += 1;
-        return [makeBall(1), makeBall(2), makeBall(3)];
+      fetchRecentBalls: async (_id, count) => {
+        recentCalls += 1;
+        return recentBalls.slice(-count);
       },
       heartbeatIntervalMs: 60_000
     });
 
     const port = await listenRandomPort(server);
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo`);
-    const collector = collectMessages(ws, (msgs) => msgs.length >= 2);
+    const collector = collectMessages(ws, (msgs) => msgs.filter((m) => m.type === 'ball').length >= 22);
 
     try {
       await existsStarted;
-      // Live ball emitted during matchExists check is buffered and delivered in order.
-      events.emit('ball', { matchId: 'demo', ball: makeBall(4), serverTs: Date.now() });
+      // Live ball 25 (overlap) and 26 emitted during matchExists check are buffered safely.
+      events.emit('ball', { matchId: 'demo', ball: makeBall(25), serverTs: Date.now() });
+      events.emit('ball', { matchId: 'demo', ball: makeBall(26), serverTs: Date.now() });
+      events.emit('leaderboard', { matchId: 'demo', cycleId: 'cycle-z', leaderboard: [{ rank: 1, points: 10 }] });
       existsResolve();
       await new Promise((r) => setTimeout(r, 30));
-      events.emit('ball', { matchId: 'demo', ball: makeBall(5), serverTs: Date.now() });
+      events.emit('ball', { matchId: 'demo', ball: makeBall(27), serverTs: Date.now() });
 
       const msgs = await collector.done;
-      expect(replayCalls).toBe(0);
-      expect(msgs.map((m) => m.seq)).toEqual([4, 5]);
+      const ballSeqs = msgs.filter((m) => m.type === 'ball').map((m) => m.seq);
+      const lbMsg = msgs.find((m) => m.type === 'leaderboard');
+      expect(recentCalls).toBe(1);
+      expect(ballSeqs).toEqual(Array.from({ length: 22 }, (_, i) => i + 6)); // 6..27
+      expect(lbMsg).toEqual({
+        type: 'leaderboard',
+        cycleId: 'cycle-z',
+        leaderboard: [{ rank: 1, points: 10 }]
+      });
     } finally {
       ws.close();
       await hub.close();

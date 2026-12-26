@@ -115,8 +115,8 @@ export async function seedAdminUser() {
   const doc = await User.findOneAndUpdate(
     { email },
     {
-      $set: { role: 'admin', name },
-      $setOnInsert: { email, passwordHash }
+      $set: { role: 'admin', name, passwordHash },
+      $setOnInsert: { email }
     },
     { upsert: true, new: true }
   ).lean();

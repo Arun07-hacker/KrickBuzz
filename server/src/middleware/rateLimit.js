@@ -1,9 +1,62 @@
+import crypto from 'node:crypto';
+import { logger } from '../logger.js';
+import { getRedisCommandClient } from '../redis/client.js';
+
+const REDIS_SLIDING_WINDOW_LUA = `
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local windowMs = tonumber(ARGV[2])
+local max = tonumber(ARGV[3])
+local member = ARGV[4]
+local recordHit = tonumber(ARGV[5])
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now - windowMs)
+local count = redis.call('ZCARD', key)
+
+if count >= max then
+  local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  local retryAfter = 1
+  if oldest[2] then
+    retryAfter = math.max(1, math.ceil((tonumber(oldest[2]) + windowMs - now) / 1000))
+  end
+  return {0, retryAfter}
+end
+
+if recordHit == 1 then
+  redis.call('ZADD', key, now, member)
+  redis.call('PEXPIRE', key, windowMs)
+end
+return {1, 0}
+`;
+
+async function checkRedisWindow(client, key, windowMs, max, recordHit) {
+  const now = Date.now();
+  const member = `${now}-${crypto.randomBytes(4).toString('hex')}`;
+  const res = await client.eval(REDIS_SLIDING_WINDOW_LUA, {
+    keys: [key],
+    arguments: [String(now), String(windowMs), String(max), member, recordHit ? '1' : '0']
+  });
+  const allowed = Number(res?.[0]) === 1;
+  const retryAfter = Number(res?.[1]) || 0;
+  return { allowed, retryAfter };
+}
+
 /**
- * Lightweight in-memory sliding-window rate limiter factory.
- * Cleans up expired buckets periodically so memory stays bounded.
+ * Sliding-window rate limiter factory.
+ * Uses Redis sorted sets automatically when `REDIS_URL` is configured (or an
+ * injected `redisClient` is passed) so limits are shared across instances;
+ * falls back cleanly to an in-memory Map in single-instance local dev.
  */
-export function createRateLimiter({ windowMs, max, keyFn, message = 'Too many requests' }) {
+export function createRateLimiter({
+  windowMs,
+  max,
+  keyFn,
+  message = 'Too many requests',
+  prefix = 'rl',
+  redisClient = null
+}) {
   const hits = new Map();
+  let warnedFallback = false;
 
   const cleanup = setInterval(() => {
     const cutoff = Date.now() - windowMs;
@@ -18,11 +71,44 @@ export function createRateLimiter({ windowMs, max, keyFn, message = 'Too many re
   }, Math.max(windowMs, 10000));
   cleanup.unref();
 
-  return function rateLimitMiddleware(req, res, next) {
-    const key = keyFn(req);
+  return async function rateLimitMiddleware(req, res, next) {
+    const rawKey = keyFn(req);
+    const activeRedis = redisClient || getRedisCommandClient();
+
+    if (activeRedis) {
+      try {
+        const result = await checkRedisWindow(
+          activeRedis,
+          `krikbuzz:${prefix}:${rawKey}`,
+          windowMs,
+          max,
+          true
+        );
+        if (!result.allowed) {
+          res.set('Retry-After', String(result.retryAfter || 1));
+          res.status(429).json({
+            error: message,
+            code: 'RATE_LIMITED',
+            retryAfter: result.retryAfter || 1
+          });
+          return;
+        }
+        next();
+        return;
+      } catch (err) {
+        if (!warnedFallback) {
+          warnedFallback = true;
+          logger.warn('Redis rate limiter unavailable; falling back to local memory', {
+            prefix,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+    }
+
     const now = Date.now();
     const cutoff = now - windowMs;
-    const prev = hits.get(key) || [];
+    const prev = hits.get(rawKey) || [];
     const recent = prev.filter((ts) => ts > cutoff);
 
     if (recent.length >= max) {
@@ -38,7 +124,7 @@ export function createRateLimiter({ windowMs, max, keyFn, message = 'Too many re
     }
 
     recent.push(now);
-    hits.set(key, recent);
+    hits.set(rawKey, recent);
     next();
   };
 }
@@ -46,8 +132,15 @@ export function createRateLimiter({ windowMs, max, keyFn, message = 'Too many re
 /**
  * Sliding-window limiter that ONLY counts explicitly recorded failures
  * (e.g. failed login attempts) so valid requests never consume the budget.
+ * Uses Redis when connected and falls back cleanly to local memory.
  */
-export function createFailureLimiter({ windowMs, max, keyFn }) {
+export function createFailureLimiter({
+  windowMs,
+  max,
+  keyFn,
+  prefix = 'fail-rl',
+  redisClient = null
+}) {
   const failures = new Map();
 
   const cleanup = setInterval(() => {
@@ -64,28 +157,59 @@ export function createFailureLimiter({ windowMs, max, keyFn }) {
   cleanup.unref();
 
   return {
-    getRetryAfter(req) {
-      const key = keyFn(req);
+    async getRetryAfter(req) {
+      const rawKey = keyFn(req);
+      const activeRedis = redisClient || getRedisCommandClient();
+      if (activeRedis) {
+        try {
+          const result = await checkRedisWindow(
+            activeRedis,
+            `krikbuzz:${prefix}:${rawKey}`,
+            windowMs,
+            max,
+            false
+          );
+          return result.allowed ? 0 : Math.max(1, result.retryAfter);
+        } catch {
+          // Fall through to local memory map.
+        }
+      }
+
       const now = Date.now();
       const cutoff = now - windowMs;
-      const recent = (failures.get(key) || []).filter((ts) => ts > cutoff);
+      const recent = (failures.get(rawKey) || []).filter((ts) => ts > cutoff);
       if (recent.length === 0) {
-        failures.delete(key);
+        failures.delete(rawKey);
         return 0;
       }
-      failures.set(key, recent);
+      failures.set(rawKey, recent);
       if (recent.length >= max) {
         return Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
       }
       return 0;
     },
-    recordFailure(req) {
-      const key = keyFn(req);
+    async recordFailure(req) {
+      const rawKey = keyFn(req);
+      const activeRedis = redisClient || getRedisCommandClient();
+      if (activeRedis) {
+        try {
+          const now = Date.now();
+          const member = `${now}-${crypto.randomBytes(4).toString('hex')}`;
+          await activeRedis.eval(REDIS_SLIDING_WINDOW_LUA, {
+            keys: [`krikbuzz:${prefix}:${rawKey}`],
+            arguments: [String(now), String(windowMs), String(max + 1000), member, '1']
+          });
+          return;
+        } catch {
+          // Fall through to local memory map.
+        }
+      }
+
       const now = Date.now();
       const cutoff = now - windowMs;
-      const recent = (failures.get(key) || []).filter((ts) => ts > cutoff);
+      const recent = (failures.get(rawKey) || []).filter((ts) => ts > cutoff);
       recent.push(now);
-      failures.set(key, recent);
+      failures.set(rawKey, recent);
     }
   };
 }

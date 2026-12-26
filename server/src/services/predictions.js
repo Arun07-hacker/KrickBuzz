@@ -67,6 +67,11 @@ export async function placePrediction({ userId, matchId, innings, over, bucket }
       code: 'PAST_INNINGS'
     });
   }
+  if (innings > currentInnings) {
+    throw new AppError(400, 'Cannot predict a future innings that has not started yet', {
+      code: 'FUTURE_INNINGS'
+    });
+  }
 
   const cycle = match.cycle || 1;
   const cycleId = match.cycleId || 'legacy';

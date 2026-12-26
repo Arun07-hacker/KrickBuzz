@@ -5,6 +5,7 @@ export { Prediction } from './Prediction.js';
 export { OverResult } from './OverResult.js';
 export { ChatMessage } from './ChatMessage.js';
 export { Summary } from './Summary.js';
+export { PushSubscription } from './PushSubscription.js';
 
 import { User } from './User.js';
 import { Match } from './Match.js';
@@ -13,6 +14,7 @@ import { Prediction } from './Prediction.js';
 import { OverResult } from './OverResult.js';
 import { ChatMessage } from './ChatMessage.js';
 import { Summary } from './Summary.js';
+import { PushSubscription } from './PushSubscription.js';
 
 /**
  * Drops superseded pre-cycleId unique indexes if upgrading an existing database,
@@ -40,6 +42,6 @@ export async function ensureAllIndexes() {
     dropLegacyIndex(Summary, 'matchId_1_innings_1')
   ]);
 
-  const models = [User, Match, Ball, Prediction, OverResult, ChatMessage, Summary];
+  const models = [User, Match, Ball, Prediction, OverResult, ChatMessage, Summary, PushSubscription];
   await Promise.all(models.map((Model) => Model.createIndexes()));
 }
