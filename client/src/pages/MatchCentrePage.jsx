@@ -31,11 +31,23 @@ const TABS = [
 async function fetchAllMatchBalls(matchId, startSince = 0) {
   const collected = [];
   let cursor = startSince;
+  let replayGap = null;
 
   for (let page = 0; page < MAX_BALL_PAGES; page++) {
     const res = await apiRequest(
       `/api/matches/${encodeURIComponent(matchId)}/balls?since=${cursor}`
     );
+    if (page === 0 && (res.staleCursor || res.replayComplete === false)) {
+      replayGap = {
+        requestedSince: cursor,
+        earliestAvailableSeq: res.earliestAvailableSeq,
+        replayComplete: false,
+        message:
+          res.earliestAvailableSeq !== undefined
+            ? `History before seq ${res.earliestAvailableSeq} is unavailable; showing retained deliveries from seq ${res.earliestAvailableSeq}.`
+            : 'Earlier ball history is unavailable; showing the latest retained deliveries.'
+      };
+    }
     const batch = res.balls || [];
     if (batch.length === 0) break;
     for (const b of batch) collected.push(b);
@@ -44,7 +56,7 @@ async function fetchAllMatchBalls(matchId, startSince = 0) {
     cursor = lastBatchSeq;
   }
 
-  return collected;
+  return { balls: collected, replayGap };
 }
 
 function mergeBallsBySeq(existing, incoming) {
@@ -72,6 +84,7 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
   const [chatMessages, setChatMessages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [restReplayGap, setRestReplayGap] = useState(null);
   const [announcement, setAnnouncement] = useState('');
   const [online, setOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -162,8 +175,16 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
     );
   }, []);
 
-  const { status: wsStatus, lastSeq, offlineLab, simulateOffline, manualReconnect, resetTracking, seedSeenSeqs } =
-    useMatchSocket(activeMatchId, {
+  const {
+    status: wsStatus,
+    lastSeq,
+    replayGap: wsReplayGap,
+    offlineLab,
+    simulateOffline,
+    manualReconnect,
+    resetTracking,
+    seedSeenSeqs
+  } = useMatchSocket(activeMatchId, {
       onBall: useCallback(
         (ball) => {
           setBalls((prev) => {
@@ -265,6 +286,7 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
   const loadInitialData = useCallback(async () => {
     setLoading(true);
     setError('');
+    setRestReplayGap(null);
     setBalls([]);
     setLeaderboard([]);
     setSummaries([]);
@@ -273,7 +295,7 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
     const reqToken = ++cycleReqTokenRef.current;
     resetTracking(0);
     try {
-      const [listRes, detailRes, loadedBalls, lbRes, chatRes, sumRes] = await Promise.all([
+      const [listRes, detailRes, ballsResult, lbRes, chatRes, sumRes] = await Promise.all([
         apiRequest('/api/matches'),
         apiRequest(`/api/matches/${encodeURIComponent(activeMatchId)}`),
         fetchAllMatchBalls(activeMatchId, 0),
@@ -283,6 +305,9 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
       ]);
 
       if (cycleReqTokenRef.current !== reqToken) return;
+
+      const loadedBalls = ballsResult.balls || [];
+      setRestReplayGap(ballsResult.replayGap || null);
 
       const loadedMatch = detailRes.match || null;
       const loadedCycleId = loadedMatch?.cycleId || null;
@@ -338,6 +363,8 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
     }
   }
 
+  const effectiveReplayGap = wsReplayGap || restReplayGap;
+
   return (
     <div className="app-container">
       {/* Throttled screen-reader announcements for live balls and wickets */}
@@ -353,6 +380,7 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
         recentBalls={currentCycleBalls}
         wsStatus={wsStatus}
         online={online}
+        replayGap={effectiveReplayGap}
         theme={theme}
         onToggleTheme={onToggleTheme}
         user={user}

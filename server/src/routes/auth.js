@@ -55,28 +55,32 @@ export function createAuthRouter() {
   });
 
   router.post('/login', validateBody(loginSchema), async (req, res, next) => {
-    const retryAfter = Math.max(
-      await failedByIpEmail.getRetryAfter(req),
-      await failedByIp.getRetryAfter(req)
-    );
-    if (retryAfter > 0) {
-      res.set('Retry-After', String(retryAfter));
-      res.status(429).json({
-        error: 'Too many failed login attempts. Please wait and try again.',
-        code: 'RATE_LIMITED',
-        retryAfter
-      });
-      return;
-    }
-
     try {
-      const result = await loginUser(req.body);
-      res.status(200).json(result);
-    } catch (err) {
-      if (err instanceof AppError && err.statusCode === 401) {
-        await failedByIpEmail.recordFailure(req);
-        await failedByIp.recordFailure(req);
+      const retryAfter = Math.max(
+        await failedByIpEmail.getRetryAfter(req),
+        await failedByIp.getRetryAfter(req)
+      );
+      if (retryAfter > 0) {
+        res.set('Retry-After', String(retryAfter));
+        res.status(429).json({
+          error: 'Too many failed login attempts. Please wait and try again.',
+          code: 'RATE_LIMITED',
+          retryAfter
+        });
+        return;
       }
+
+      try {
+        const result = await loginUser(req.body);
+        res.status(200).json(result);
+      } catch (err) {
+        if (err instanceof AppError && err.statusCode === 401) {
+          await failedByIpEmail.recordFailure(req);
+          await failedByIp.recordFailure(req);
+        }
+        throw err;
+      }
+    } catch (err) {
       next(err);
     }
   });

@@ -18,15 +18,25 @@ export function computeReconnectDelay(attempt, rng = Math.random) {
  * - Connects to `/ws?matchId=<id>&since=<lastSeq>`.
  * - Guarantees a single active socket per matchId (no duplicates on re-renders / StrictMode).
  * - Deduplicates balls by `seq`, sorts replays cleanly, and handles
- *   `ball`, `scorecard`, `commentary`, `chat`, `leaderboard`, and `summary` messages.
+ *   `ball`, `scorecard`, `commentary`, `chat`, `leaderboard`, `summary`, and `replay_gap` messages.
  * - Supports a real 10s offline test (`simulateOffline`) for the Reconnect Lab.
  */
 export function useMatchSocket(
   matchId,
-  { onBall, onScorecard, onCommentary, onChat, onLeaderboard, onSummary, initialLastSeq = 0 } = {}
+  {
+    onBall,
+    onScorecard,
+    onCommentary,
+    onChat,
+    onLeaderboard,
+    onSummary,
+    onReplayGap,
+    initialLastSeq = 0
+  } = {}
 ) {
   const [status, setStatus] = useState('reconnecting'); // 'connected' | 'reconnecting' | 'offline'
   const [lastSeq, setLastSeq] = useState(initialLastSeq);
+  const [replayGap, setReplayGap] = useState(null);
   const [offlineLab, setOfflineLab] = useState({
     active: false,
     remainingSec: 0,
@@ -43,7 +53,8 @@ export function useMatchSocket(
     onCommentary,
     onChat,
     onLeaderboard,
-    onSummary
+    onSummary,
+    onReplayGap
   });
   callbacksRef.current = {
     onBall,
@@ -51,7 +62,8 @@ export function useMatchSocket(
     onCommentary,
     onChat,
     onLeaderboard,
-    onSummary
+    onSummary,
+    onReplayGap
   };
 
   const wsRef = useRef(null);
@@ -70,6 +82,7 @@ export function useMatchSocket(
     lastSeqRef.current = seq;
     seenSeqsRef.current = new Set();
     setLastSeq(seq);
+    setReplayGap(null);
   }, []);
 
   const seedSeenSeqs = useCallback((seqs) => {
@@ -194,6 +207,19 @@ export function useMatchSocket(
         }
         if (msg.type === 'leaderboard') {
           callbacksRef.current.onLeaderboard?.(msg);
+          return;
+        }
+        if (msg.type === 'replay_gap') {
+          const gapInfo = {
+            requestedSince: msg.requestedSince,
+            earliestAvailableSeq: msg.earliestAvailableSeq,
+            replayComplete: false,
+            message:
+              msg.message ||
+              `History before seq ${msg.earliestAvailableSeq} is unavailable; showing live balls from seq ${msg.earliestAvailableSeq}.`
+          };
+          setReplayGap(gapInfo);
+          callbacksRef.current.onReplayGap?.(gapInfo);
           return;
         }
         if (msg.type === 'summary') {
@@ -326,6 +352,7 @@ export function useMatchSocket(
   return {
     status,
     lastSeq,
+    replayGap,
     offlineLab,
     simulateOffline,
     manualReconnect,

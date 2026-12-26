@@ -1,16 +1,37 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import { resetConfigCache } from '../src/config.js';
 
 describe('Production static serving & SPA fallback', () => {
   let app;
+  let tempDistDir;
+  let emptyDistDir;
 
   beforeAll(() => {
     process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/unused-spa-test';
     process.env.JWT_SECRET = 'test-jwt-secret-must-be-at-least-32-chars';
     resetConfigCache();
-    app = createApp({ serveStatic: true });
+
+    // Use a self-contained temp fixture so this test is deterministic on clean
+    // checkouts even before `client/dist` has been built (e.g., CI ordering).
+    tempDistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kb-spa-dist-'));
+    fs.writeFileSync(
+      path.join(tempDistDir, 'index.html'),
+      '<!doctype html><html><head><title>Krikbuzz Live</title></head><body><div id="root"></div></body></html>',
+      'utf8'
+    );
+    emptyDistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kb-spa-empty-'));
+
+    app = createApp({ serveStatic: true, clientDistDir: tempDistDir });
+  });
+
+  afterAll(() => {
+    if (tempDistDir) fs.rmSync(tempDistDir, { recursive: true, force: true });
+    if (emptyDistDir) fs.rmSync(emptyDistDir, { recursive: true, force: true });
   });
 
   it('serves index.html for root and client-side routes', async () => {
@@ -40,6 +61,12 @@ describe('Production static serving & SPA fallback', () => {
     const wsSubRes = await request(app).get('/ws/check');
     expect(wsSubRes.status).toBe(404);
     expect(wsSubRes.text).not.toContain('<div id="root">');
+  });
+
+  it('returns 404 (not fake 200) when client build index.html is missing', async () => {
+    const missingApp = createApp({ serveStatic: true, clientDistDir: emptyDistDir });
+    const res = await request(missingApp).get('/');
+    expect(res.status).toBe(404);
   });
 });
 

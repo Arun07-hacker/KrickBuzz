@@ -26,6 +26,10 @@ const overLockSchema = new mongoose.Schema(
       default: 0,
       min: 0
     },
+    activeTokens: {
+      type: [String],
+      default: []
+    },
     lockedAt: {
       type: Date,
       default: null

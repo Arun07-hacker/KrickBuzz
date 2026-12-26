@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { AppError } from '../errors.js';
 import { logger } from '../logger.js';
 import { getRedisCommandClient } from '../redis/client.js';
 
@@ -43,6 +44,13 @@ async function checkRedisWindow(client, key, windowMs, max, recordHit) {
 
 function shouldFailClosedWithoutRedis() {
   return process.env.NODE_ENV === 'production' && process.env.MULTI_INSTANCE === 'true';
+}
+
+function redisUnavailableError() {
+  return new AppError(503, 'Rate limit service temporarily unavailable', {
+    code: 'REDIS_UNAVAILABLE',
+    headers: { 'Retry-After': '5' }
+  });
 }
 
 /**
@@ -159,16 +167,25 @@ export function createRateLimiter({
 /**
  * Sliding-window limiter that ONLY counts explicitly recorded failures
  * (e.g. failed login attempts) so valid requests never consume the budget.
- * Uses Redis when connected and falls back cleanly to local memory.
+ *
+ * Outage policy matches `createRateLimiter`:
+ * - Single-instance dev/prod (`MULTI_INSTANCE !== 'true'`): falls back cleanly
+ *   to an in-memory Map.
+ * - Multi-instance production (`MULTI_INSTANCE === 'true'` and `NODE_ENV === 'production'`):
+ *   throws `AppError(503, ..., { code: 'REDIS_UNAVAILABLE', headers: { 'Retry-After': '5' } })`
+ *   on both `getRetryAfter` and `recordFailure` instead of silently reverting to
+ *   per-process counters.
  */
 export function createFailureLimiter({
   windowMs,
   max,
   keyFn,
   prefix = 'fail-rl',
-  redisClient = null
+  redisClient = null,
+  requireRedis = null
 }) {
   const failures = new Map();
+  let warnedFallback = false;
 
   const cleanup = setInterval(() => {
     const cutoff = Date.now() - windowMs;
@@ -187,6 +204,8 @@ export function createFailureLimiter({
     async getRetryAfter(req) {
       const rawKey = keyFn(req);
       const activeRedis = redisClient || getRedisCommandClient();
+      const failClosed = requireRedis ?? shouldFailClosedWithoutRedis();
+
       if (activeRedis) {
         try {
           const result = await checkRedisWindow(
@@ -197,9 +216,18 @@ export function createFailureLimiter({
             false
           );
           return result.allowed ? 0 : Math.max(1, result.retryAfter);
-        } catch {
-          // Fall through to local memory map.
+        } catch (err) {
+          if (failClosed) throw redisUnavailableError();
+          if (!warnedFallback) {
+            warnedFallback = true;
+            logger.warn('Redis failure limiter unavailable; falling back to local memory', {
+              prefix,
+              error: err instanceof Error ? err.message : String(err)
+            });
+          }
         }
+      } else if (failClosed) {
+        throw redisUnavailableError();
       }
 
       const now = Date.now();
@@ -218,6 +246,8 @@ export function createFailureLimiter({
     async recordFailure(req) {
       const rawKey = keyFn(req);
       const activeRedis = redisClient || getRedisCommandClient();
+      const failClosed = requireRedis ?? shouldFailClosedWithoutRedis();
+
       if (activeRedis) {
         try {
           const now = Date.now();
@@ -227,9 +257,18 @@ export function createFailureLimiter({
             arguments: [String(now), String(windowMs), String(max + 1000), member, '1']
           });
           return;
-        } catch {
-          // Fall through to local memory map.
+        } catch (err) {
+          if (failClosed) throw redisUnavailableError();
+          if (!warnedFallback) {
+            warnedFallback = true;
+            logger.warn('Redis failure limiter unavailable; falling back to local memory', {
+              prefix,
+              error: err instanceof Error ? err.message : String(err)
+            });
+          }
         }
+      } else if (failClosed) {
+        throw redisUnavailableError();
       }
 
       const now = Date.now();

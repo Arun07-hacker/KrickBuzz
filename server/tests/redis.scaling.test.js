@@ -1,5 +1,8 @@
+import request from 'supertest';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
+import { createApp } from '../src/app.js';
+import { resetConfigCache } from '../src/config.js';
 import { createFailureLimiter, createRateLimiter } from '../src/middleware/rateLimit.js';
 import { attachRedisEventBridge, BRIDGED_EVENTS } from '../src/redis/client.js';
 import { SimulatorLeaderElector } from '../src/simulator/leader.js';
@@ -268,5 +271,87 @@ describe('Redis Pub/Sub bridge, shared rate limits, and leader election', () => 
     expect(res.statusCode).toBe(503);
     expect(res.body.code).toBe('REDIS_UNAVAILABLE');
     expect(res.headers['Retry-After']).toBe('5');
+  });
+
+  it('createFailureLimiter fails closed on missing or throwing Redis in strict multi-instance mode', async () => {
+    const missingRedisLimiter = createFailureLimiter({
+      windowMs: 60_000,
+      max: 3,
+      prefix: 'fail-strict-missing',
+      keyFn: () => '1.2.3.4:u@example.com',
+      requireRedis: true
+    });
+
+    await expect(missingRedisLimiter.getRetryAfter({})).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'REDIS_UNAVAILABLE',
+      headers: { 'Retry-After': '5' }
+    });
+    await expect(missingRedisLimiter.recordFailure({})).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'REDIS_UNAVAILABLE',
+      headers: { 'Retry-After': '5' }
+    });
+
+    let calls = 0;
+    const throwingOnWriteLimiter = createFailureLimiter({
+      windowMs: 60_000,
+      max: 3,
+      prefix: 'fail-strict-write',
+      keyFn: () => '1.2.3.4:u@example.com',
+      requireRedis: true,
+      redisClient: {
+        eval: async () => {
+          calls += 1;
+          if (calls === 1) return [1, 0]; // getRetryAfter succeeds
+          throw new Error('REDIS_WRITE_DOWN'); // recordFailure fails
+        }
+      }
+    });
+
+    expect(await throwingOnWriteLimiter.getRetryAfter({})).toBe(0);
+    await expect(throwingOnWriteLimiter.recordFailure({})).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'REDIS_UNAVAILABLE',
+      headers: { 'Retry-After': '5' }
+    });
+
+    // End-to-end check on POST /api/auth/login returning 503 + Retry-After when
+    // MULTI_INSTANCE=true and NODE_ENV=production and the Redis client is disconnected.
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevMulti = process.env.MULTI_INSTANCE;
+    const prevRedis = process.env.REDIS_URL;
+    const prevMongo = process.env.MONGODB_URI;
+    const prevJwt = process.env.JWT_SECRET;
+    const prevAdminPw = process.env.ADMIN_PASSWORD;
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.MULTI_INSTANCE = 'true';
+      process.env.REDIS_URL = 'redis://127.0.0.1:6379';
+      process.env.ADMIN_PASSWORD = 'StrongTestPassword!2026';
+      process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/unused-fail-rl';
+      process.env.JWT_SECRET = 'test-jwt-secret-must-be-at-least-32-chars';
+      resetConfigCache();
+
+      const strictApp = createApp({ serveStatic: false });
+      const res = await request(strictApp)
+        .post('/api/auth/login')
+        .send({ email: 'fan@example.com', password: 'Password123!' });
+      expect(res.status).toBe(503);
+      expect(res.body.code).toBe('REDIS_UNAVAILABLE');
+      expect(res.headers['retry-after']).toBe('5');
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      process.env.MULTI_INSTANCE = prevMulti;
+      if (prevRedis === undefined) delete process.env.REDIS_URL;
+      else process.env.REDIS_URL = prevRedis;
+      if (prevAdminPw === undefined) delete process.env.ADMIN_PASSWORD;
+      else process.env.ADMIN_PASSWORD = prevAdminPw;
+      if (prevMongo === undefined) delete process.env.MONGODB_URI;
+      else process.env.MONGODB_URI = prevMongo;
+      if (prevJwt === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwt;
+      resetConfigCache();
+    }
   });
 });

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { AppError, isDuplicateKeyError } from '../errors.js';
 import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
@@ -5,32 +6,47 @@ import { Ball, OverLock, OverResult, Prediction } from '../models/index.js';
 import { getMatchOrThrow } from './matches.js';
 
 export const VALID_BUCKETS = ['0-5', '6-10', '11+'];
-const STALE_LOCK_MS = 5_000;
+export const DEFAULT_STALE_LOCK_MS = 10_000;
 
 /**
  * Atomically transitions an over's `OverLock` to `'locked'` before its first
  * ball is persisted, waiting briefly if an in-flight prediction currently holds
- * a reservation (`inFlightPredictions > 0`).
+ * an active reservation token (`inFlightPredictions > 0`).
  *
- * Works on standalone MongoDB, mongodb-memory-server, and Atlas M0 (no replica
- * set required) while serializing across arbitrary server instances.
+ * Safety guarantees:
+ * - Never bypasses a live, non-stale reservation on timeout: throws a retryable
+ *   `AppError(409, ..., { code: 'OVER_LOCK_CONTENTION' })` instead so the ball
+ *   cannot insert while an active prediction is mid-flight.
+ * - Recovers crashed/abandoned reservations only after `staleLockMs` without
+ *   allowing the evicted reservation token to insert afterward (prediction checks
+ *   that its token is still present in `activeTokens` right before `Prediction.create`).
+ * - Monotonic state machine: `'locked'` and `'completed'` never revert to `'open'`.
  */
-export async function lockOverForBall({ matchId, cycleId, innings, over, maxWaitMs = 1500 }) {
+export async function lockOverForBall({
+  matchId,
+  cycleId,
+  innings,
+  over,
+  maxWaitMs = 1500,
+  staleLockMs = DEFAULT_STALE_LOCK_MS
+}) {
   const key = { matchId, cycleId, innings, over };
   const deadline = Date.now() + maxWaitMs;
 
   while (true) {
-    // Already locked or completed — fast path.
-    const existing = await OverLock.findOne(key).select('status inFlightPredictions updatedAt').lean();
+    // Already locked or completed — fast path (monotonic, never reopens).
+    const existing = await OverLock.findOne(key)
+      .select('status inFlightPredictions updatedAt')
+      .lean();
     if (existing && (existing.status === 'locked' || existing.status === 'completed')) {
       return existing;
     }
 
-    // Attempt atomic transition: open + 0 in-flight -> locked (or insert new locked doc).
+    // Attempt atomic transition: open + 0 in-flight + no active tokens -> locked (or upsert new locked doc).
     try {
       const locked = await OverLock.findOneAndUpdate(
-        { ...key, status: 'open', inFlightPredictions: 0 },
-        { $set: { status: 'locked', lockedAt: new Date() } },
+        { ...key, status: 'open', inFlightPredictions: 0, 'activeTokens.0': { $exists: false } },
+        { $set: { status: 'locked', lockedAt: new Date(), activeTokens: [] } },
         { upsert: true, new: true }
       ).lean();
       return locked;
@@ -38,22 +54,20 @@ export async function lockOverForBall({ matchId, cycleId, innings, over, maxWait
       if (!isDuplicateKeyError(err)) throw err;
     }
 
-    // Recover from a crashed writer whose in-flight reservation stayed stale.
-    const staleCutoff = new Date(Date.now() - STALE_LOCK_MS);
+    // Recover from a crashed writer whose in-flight reservation exceeded staleLockMs.
+    const staleCutoff = new Date(Date.now() - staleLockMs);
     const recovered = await OverLock.findOneAndUpdate(
       { ...key, status: 'open', updatedAt: { $lt: staleCutoff } },
-      { $set: { status: 'locked', inFlightPredictions: 0, lockedAt: new Date() } },
+      { $set: { status: 'locked', inFlightPredictions: 0, activeTokens: [], lockedAt: new Date() } },
       { new: true }
     ).lean();
     if (recovered) return recovered;
 
+    // Never forcibly lock while a live non-stale reservation is still active!
     if (Date.now() >= deadline) {
-      // Final safe transition if predictions timed out.
-      return OverLock.findOneAndUpdate(
-        key,
-        { $set: { status: 'locked', lockedAt: new Date() } },
-        { upsert: true, new: true }
-      ).lean();
+      throw new AppError(409, `Over ${over} has an active prediction reservation; retry shortly`, {
+        code: 'OVER_LOCK_CONTENTION'
+      });
     }
 
     await new Promise((r) => setTimeout(r, 8));
@@ -63,23 +77,25 @@ export async function lockOverForBall({ matchId, cycleId, innings, over, maxWait
 export async function markOverCompleted({ matchId, cycleId, innings, over }) {
   await OverLock.findOneAndUpdate(
     { matchId, cycleId, innings, over },
-    { $set: { status: 'completed' } },
+    { $set: { status: 'completed', inFlightPredictions: 0, activeTokens: [] } },
     { upsert: true }
   );
 }
 
 async function acquirePredictionReservation(key, cycle) {
+  const token = crypto.randomUUID();
   for (let attempt = 1; attempt <= 5; attempt++) {
     try {
       await OverLock.findOneAndUpdate(
         { ...key, status: 'open' },
         {
           $inc: { inFlightPredictions: 1 },
+          $push: { activeTokens: token },
           $setOnInsert: { status: 'open', lockedAt: null }
         },
         { upsert: true, new: true }
       ).lean();
-      return true;
+      return token;
     } catch (err) {
       if (!isDuplicateKeyError(err)) throw err;
       const doc = await OverLock.findOne(key).select('status').lean();
@@ -110,13 +126,14 @@ async function acquirePredictionReservation(key, cycle) {
       }
     }
   }
-  return false;
+  throw new AppError(409, `Over ${key.over} is busy; please retry`, { code: 'OVER_LOCKED' });
 }
 
-async function releasePredictionReservation(key) {
+async function releasePredictionReservation(key, token) {
+  if (!token) return;
   await OverLock.updateOne(
-    { ...key, inFlightPredictions: { $gt: 0 } },
-    { $inc: { inFlightPredictions: -1 } }
+    { ...key, activeTokens: token },
+    { $pull: { activeTokens: token }, $inc: { inFlightPredictions: -1 } }
   ).catch(() => {});
 }
 
@@ -191,10 +208,11 @@ export async function placePrediction({ userId, matchId, innings, over, bucket }
   const cycleId = match.cycleId || 'legacy';
   const lockKey = { matchId, cycleId, innings, over };
 
-  // Atomically reserve an open lock slot for this over so first-ball insertion
-  // on ANY server instance cannot race between check and Prediction.create().
+  // Atomically reserve an open lock slot with a unique lease token so first-ball
+  // insertion on ANY server instance cannot race between check and Prediction.create().
+  let reservationToken = null;
   if (innings === currentInnings) {
-    await acquirePredictionReservation(lockKey, cycle);
+    reservationToken = await acquirePredictionReservation(lockKey, cycle);
   }
 
   try {
@@ -213,7 +231,9 @@ export async function placePrediction({ userId, matchId, innings, over, bucket }
       }
 
       if (overBalls.length > 0) {
-        await OverLock.updateOne(lockKey, { $set: { status: 'locked', lockedAt: new Date() } }).catch(() => {});
+        await OverLock.updateOne(lockKey, {
+          $set: { status: 'locked', inFlightPredictions: 0, activeTokens: [], lockedAt: new Date() }
+        }).catch(() => {});
         throw new AppError(409, `Over ${over} has already started; predictions are locked`, {
           code: 'OVER_LOCKED'
         });
@@ -226,6 +246,20 @@ export async function placePrediction({ userId, matchId, innings, over, bucket }
       if (laterBall) {
         throw new AppError(400, `Over ${over} is in the past`, {
           code: 'PAST_OVER'
+        });
+      }
+
+      // Confirm our reservation lease is still valid and refresh updatedAt before writing.
+      // If a crashed-reservation recovery already transitioned this over to 'locked',
+      // abort cleanly with 409 instead of inserting a late prediction.
+      const stillHeld = await OverLock.findOneAndUpdate(
+        { ...lockKey, status: 'open', activeTokens: reservationToken },
+        { $set: { updatedAt: new Date() } },
+        { new: true }
+      ).lean();
+      if (!stillHeld) {
+        throw new AppError(409, `Over ${over} has already started; predictions are locked`, {
+          code: 'OVER_LOCKED'
         });
       }
     }
@@ -262,8 +296,8 @@ export async function placePrediction({ userId, matchId, innings, over, bucket }
     }
     throw err;
   } finally {
-    if (innings === currentInnings) {
-      await releasePredictionReservation(lockKey);
+    if (innings === currentInnings && reservationToken) {
+      await releasePredictionReservation(lockKey, reservationToken);
     }
   }
 }

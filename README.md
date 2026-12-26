@@ -337,12 +337,13 @@ node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId
 
 | Verification Suite | Verified Result | Notes |
 | --- | --- | --- |
-| **Backend tests (Vitest + Supertest)** | **107 / 107 passed** (11 files) | Auth/RBAC + prod weak-pw guard + Google Fonts CSP, scorecard, atomic `seq`, retention, WS omitted-`since` latest-20 + `leaderboard` `cycleId` + `scorecard` events + drain-wait, REST `since` coercion, predictions race + future-innings lock, chat/moderation (`local_fallback` & `closed`), 23+ golden Ask tests + entity validator, commentary budget + `1m→5m→15m` backoff + Groq fallback, Redis Pub/Sub/rate-limit/leader election, Web Push wicket alerts + `410` cleanup, DB/LLM outage simulation. |
-| **Frontend tests (Vitest + RTL)** | **16 / 16 passed** (2 files) | `useMatchSocket` reconnect/de-dupe, live WS `scorecard` (no per-ball polling), Reconnect Lab, slim ball handling, cycle rollover, wicket hero animation guard, Feed/Predict/Chat/Ask components. |
-| **Production Vite build** | **Passed** (`1.52s`) | `dist/assets/index-CUJmHByX.js` (`211.85 kB`, gzip `67.87 kB`), `index-CK3SOvBE.css` (`24.00 kB`, gzip `5.74 kB`). |
+| **Backend tests (Vitest + Supertest)** | **116 / 116 passed, 1 skipped** (12 files) | Local run: `116` passed, `1` skipped (`redis.integration.test.js` requires a live Redis daemon; ran in GitHub Actions CI on prior commit `b662fd0`). Covers auth/RBAC, SPA fallback (temp fixture + missing-build `404`), shared `createRateLimiter` & `createFailureLimiter` fail-closed `503` (including `POST /api/auth/login`), `OverLock` lease-token serialization & non-bypass timeout, durable replay + `staleCursor`/`replay_gap`, predictions race, chat/moderation, 33 AI/Ask tests, Push SSRF/auth/ownership, outage tests. |
+| **Frontend tests (Vitest + RTL)** | **17 / 17 passed** (2 files) | `useMatchSocket` reconnect/de-dupe, live WS `scorecard` (no per-ball polling), Reconnect Lab, slim ball handling, cycle rollover, `replay_gap` / REST `staleCursor` alert banner, wicket hero animation guard, Feed/Predict/Chat/Ask components. |
+| **Production Vite build** | **Passed** (`4.81s`) | `dist/assets/index-BxZTNCWl.js` (`213.59 kB`, gzip `68.41 kB`), `index-FmVctFrz.css` (`24.18 kB`, gzip `5.78 kB`). |
+| **Local ephemeral smoke test** | **13 / 13 passed** | Verified against local `server/src/index.js` + `mongodb-memory-server` (`8.2.6`) on this working tree. |
 | **Render production smoke test** | **13 / 13 passed** | Verified against `https://krikbuzz-live-h10t.onrender.com` (prior deploy). |
-| **Fly.io WAN load test (`--since latest`)** | **50 / 50 passed** | `250` initial replay balls, `0` gaps/dupes/OOO/errors, LIVE p50 `295 ms` / p95 `771 ms` / max `1,463 ms`. |
-| **Fly.io WAN load test (`--since 0`)** | **50 / 50 passed** | `16,135` initial replay balls, `0` gaps/dupes/OOO/errors, LIVE p50 `302 ms` / p95 `5,682 ms` / max `9,695 ms`. |
+| **Fly.io WAN load test (`--since latest`)** | **50 / 50 passed** | Prior deploy (`fabf70f`): `250` initial replay balls, `0` gaps/dupes/OOO/errors, LIVE p50 `295 ms` / p95 `771 ms` / max `1,463 ms`. |
+| **Fly.io WAN load test (`--since 0`)** | **50 / 50 passed** | Prior deploy (`fabf70f`): `16,135` initial replay balls, `0` gaps/dupes/OOO/errors, LIVE p50 `302 ms` / p95 `5,682 ms` / max `9,695 ms`. |
 | **Secret scan** | **0 real secrets** | Full git history scanned; only `.env.example` placeholder matched. |
 
 *(Full metrics and caveats: [docs/LOADTEST.md](docs/LOADTEST.md). `scripts/loadtest.js` reports min, avg, p50, p95, p99, and max; live server CPU/RAM % were unavailable from `fly status`.)*
@@ -350,9 +351,10 @@ node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId
 ---
 
 ## 14. Known Limitations & Future Improvements
-- **Gemini free-tier quota (`HTTP 429 RESOURCE_EXHAUSTED`):** Calling Gemini every 3s (`20 RPM`) exceeds free-tier limits on Render; deterministic templates keep every ball instant and crash-free. Future improvement: invoke Gemini only for high-impact events (`4`, `6`, `wicket`), Ask Match, and innings summaries, with a cooldown circuit breaker.
+- **Gemini free-tier quota (`HTTP 429 RESOURCE_EXHAUSTED`):** Calling Gemini every 3s (`20 RPM`) exceeds free-tier limits on Render; deterministic templates keep every ball instant and crash-free, with global `1m → 5m → 15m` backoff, a `COMMENTARY_AI_PER_MINUTE` token bucket prioritizing `4`/`6`/wicket moments, and optional `GROQ_API_KEY` secondary failover. Live LLM provider responses remain unverified on this working tree without an active funded API key.
+- **Production dependency advisories (no forced major upgrades applied):** `npm audit --omit=dev` reports 3 server advisories (`mongodb`/`mongoose` critical, `zod` high — fixed only in breaking majors Mongoose 9 / Zod 4) and 2 client advisories (`react-router`/`react-router-dom` moderate/high — fixed only in breaking major v7).
 - **Free-tier hosting sleep & compute:** Render Free sleeps after 15 min idle (~1 min cold start) with `0.1 CPU / 512 MB RAM`; Fly.io trial stops every 5 min without billing.
-- **Single-node deployment default:** When `REDIS_URL` is unset, rate limiters and event broadcasting stay in-process for easy single-machine dev/hosting. Set `MULTI_INSTANCE=true` + `REDIS_URL` when running 2+ instances.
+- **Single-node deployment default:** When `REDIS_URL` is unset, rate limiters and event broadcasting stay in-process for easy single-machine dev/hosting. Set `MULTI_INSTANCE=true` + `REDIS_URL` when running 2+ instances (both `createRateLimiter` and `createFailureLimiter` fail closed with `503 REDIS_UNAVAILABLE` if Redis drops).
 - **VAPID keys required for live Web Push:** The push endpoints, worker, SW handlers, and opt-in UI are implemented and tested; generate and set `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` in production to activate browser alerts.
 - **Deferred items:** Playwright browser E2E / Lighthouse audit, and major-version upgrades for upstream `npm audit --omit=dev` advisories documented in [docs/SECURITY.md](docs/SECURITY.md).
 

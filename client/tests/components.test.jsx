@@ -916,4 +916,101 @@ describe('Phase 7 React components', () => {
       global.WebSocket = origWS;
     }
   });
+
+  it('MatchCentrePage surfaces accessible replay_gap alert for WS replay_gap and REST staleCursor responses', async () => {
+    const origWS = global.WebSocket;
+    let wsInstance = null;
+
+    class MockWebSocket {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+        wsInstance = this;
+        setTimeout(() => this.onopen?.(), 0);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    global.WebSocket = MockWebSocket;
+
+    try {
+      const baseMatch = {
+        id: 'demo',
+        status: 'live',
+        format: 20,
+        cycle: 1,
+        cycleId: 'cycle-gap-1',
+        currentInnings: 1,
+        teams: { teamA: 'Alpha', teamB: 'Beta', teamAShort: 'ALP', teamBShort: 'BET' },
+        scorecard: { innings: 1, runs: 12, wickets: 0, overs: '1.0', runRate: '12.00', currentBatters: [], bowlers: [] }
+      };
+
+      global.fetch = vi.fn(async (url) => {
+        const u = String(url);
+        if (u.endsWith('/api/matches/demo')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ match: baseMatch }) };
+        }
+        if (u.endsWith('/api/matches')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ matches: [baseMatch] }) };
+        }
+        if (u.includes('/balls')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              staleCursor: true,
+              replayComplete: false,
+              earliestAvailableSeq: 25,
+              balls: [{ seq: 25, cycle: 1, cycleId: 'cycle-gap-1', innings: 1, over: 0, ballInOver: 1, legal: true, batter: 'A', bowler: 'B', runsBat: 1, extras: 0, runs: 1 }]
+            })
+          };
+        }
+        if (u.includes('/leaderboard')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ leaderboard: [] }) };
+        }
+        if (u.includes('/summaries')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ summaries: [] }) };
+        }
+        if (u.includes('/chat')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ messages: [] }) };
+        }
+        return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({}) };
+      });
+
+      render(
+        <MemoryRouter>
+          <AuthProvider>
+            <MatchCentrePage theme="dark" onToggleTheme={() => {}} />
+          </AuthProvider>
+        </MemoryRouter>
+      );
+
+      // REST staleCursor alert appears immediately.
+      await waitFor(() =>
+        expect(screen.getByRole('alert')).toHaveTextContent(/History before seq 25 is unavailable/i)
+      );
+
+      // WS replay_gap message updates the alert cleanly.
+      act(() => {
+        wsInstance.onmessage({
+          data: JSON.stringify({
+            type: 'replay_gap',
+            matchId: 'demo',
+            requestedSince: 10,
+            earliestAvailableSeq: 40,
+            replayComplete: false,
+            message: 'History before seq 40 is unavailable; replaying from seq 40.'
+          })
+        });
+      });
+
+      await waitFor(() =>
+        expect(screen.getByRole('alert')).toHaveTextContent(/History before seq 40 is unavailable/i)
+      );
+    } finally {
+      global.WebSocket = origWS;
+    }
+  });
 });

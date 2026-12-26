@@ -18,6 +18,7 @@ export default function ScoreboardHeader({
   recentBalls,
   wsStatus,
   online,
+  replayGap = null,
   theme,
   onToggleTheme,
   user,
@@ -159,6 +160,13 @@ export default function ScoreboardHeader({
       {!online && (
         <div className="offline-banner" role="alert">
           You are offline — showing the last cached scorecard.
+        </div>
+      )}
+
+      {replayGap && (
+        <div className="replay-gap-banner" role="alert">
+          {replayGap.message ||
+            `Complete replay is unavailable. Earliest retained sequence: #${replayGap.earliestAvailableSeq}.`}
         </div>
       )}
 

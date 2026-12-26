@@ -487,4 +487,95 @@ describe('Predictions & Leaderboard contract + race tests (Phase 4)', () => {
       .send({ innings: 1, over: lockOver, bucket: '6-10' });
     expect(afterLock.status).toBe(409);
   });
+
+  it('never bypasses an active non-stale reservation on lockOverForBall timeout and recovers stale reservations cleanly', async () => {
+    const { OverLock } = await import('../src/models/index.js');
+    const { lockOverForBall, placePrediction } = await import('../src/services/predictions.js');
+
+    const matchDoc = await Match.findById(DEMO_MATCH_ID).lean();
+    const cycleId = matchDoc.cycleId || 'legacy';
+    const activeOver = 9;
+    const staleOver = 10;
+
+    // 1. Live non-stale reservation holds the over -> lockOverForBall MUST throw OVER_LOCK_CONTENTION
+    //    instead of forcibly flipping status='locked'!
+    await OverLock.create({
+      matchId: DEMO_MATCH_ID,
+      cycleId,
+      innings: 1,
+      over: activeOver,
+      status: 'open',
+      inFlightPredictions: 1,
+      activeTokens: ['live-token-1'],
+      lockedAt: null
+    });
+
+    await expect(
+      lockOverForBall({
+        matchId: DEMO_MATCH_ID,
+        cycleId,
+        innings: 1,
+        over: activeOver,
+        maxWaitMs: 60,
+        staleLockMs: 60_000
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'OVER_LOCK_CONTENTION' });
+
+    const stillOpen = await OverLock.findOne({
+      matchId: DEMO_MATCH_ID,
+      cycleId,
+      innings: 1,
+      over: activeOver
+    }).lean();
+    expect(stillOpen.status).toBe('open');
+    expect(stillOpen.inFlightPredictions).toBe(1);
+    expect(stillOpen.activeTokens).toEqual(['live-token-1']);
+
+    // 2. Stale/crashed reservation -> recovered cleanly to 'locked' with cleared tokens,
+    //    and subsequent predictions are rejected with 409 (never reopened!).
+    const pastDate = new Date(Date.now() - 30_000);
+    await OverLock.collection.insertOne({
+      matchId: DEMO_MATCH_ID,
+      cycleId,
+      innings: 1,
+      over: staleOver,
+      status: 'open',
+      inFlightPredictions: 1,
+      activeTokens: ['crashed-token-1'],
+      lockedAt: null,
+      createdAt: pastDate,
+      updatedAt: pastDate
+    });
+
+    const recovered = await lockOverForBall({
+      matchId: DEMO_MATCH_ID,
+      cycleId,
+      innings: 1,
+      over: staleOver,
+      maxWaitMs: 100,
+      staleLockMs: 5_000
+    });
+    expect(recovered.status).toBe('locked');
+    expect(recovered.inFlightPredictions).toBe(0);
+    expect(recovered.activeTokens).toEqual([]);
+
+    await expect(
+      placePrediction({
+        userId: fanA.user.id,
+        matchId: DEMO_MATCH_ID,
+        innings: 1,
+        over: staleOver,
+        bucket: '6-10'
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'OVER_LOCKED' });
+
+    // Confirm recovered lock stayed locked (never reopened).
+    const afterAttempt = await OverLock.findOne({
+      matchId: DEMO_MATCH_ID,
+      cycleId,
+      innings: 1,
+      over: staleOver
+    }).lean();
+    expect(afterAttempt.status).toBe('locked');
+  });
 });
