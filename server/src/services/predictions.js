@@ -1,10 +1,124 @@
 import { AppError, isDuplicateKeyError } from '../errors.js';
 import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
-import { Ball, OverResult, Prediction } from '../models/index.js';
+import { Ball, OverLock, OverResult, Prediction } from '../models/index.js';
 import { getMatchOrThrow } from './matches.js';
 
 export const VALID_BUCKETS = ['0-5', '6-10', '11+'];
+const STALE_LOCK_MS = 5_000;
+
+/**
+ * Atomically transitions an over's `OverLock` to `'locked'` before its first
+ * ball is persisted, waiting briefly if an in-flight prediction currently holds
+ * a reservation (`inFlightPredictions > 0`).
+ *
+ * Works on standalone MongoDB, mongodb-memory-server, and Atlas M0 (no replica
+ * set required) while serializing across arbitrary server instances.
+ */
+export async function lockOverForBall({ matchId, cycleId, innings, over, maxWaitMs = 1500 }) {
+  const key = { matchId, cycleId, innings, over };
+  const deadline = Date.now() + maxWaitMs;
+
+  while (true) {
+    // Already locked or completed — fast path.
+    const existing = await OverLock.findOne(key).select('status inFlightPredictions updatedAt').lean();
+    if (existing && (existing.status === 'locked' || existing.status === 'completed')) {
+      return existing;
+    }
+
+    // Attempt atomic transition: open + 0 in-flight -> locked (or insert new locked doc).
+    try {
+      const locked = await OverLock.findOneAndUpdate(
+        { ...key, status: 'open', inFlightPredictions: 0 },
+        { $set: { status: 'locked', lockedAt: new Date() } },
+        { upsert: true, new: true }
+      ).lean();
+      return locked;
+    } catch (err) {
+      if (!isDuplicateKeyError(err)) throw err;
+    }
+
+    // Recover from a crashed writer whose in-flight reservation stayed stale.
+    const staleCutoff = new Date(Date.now() - STALE_LOCK_MS);
+    const recovered = await OverLock.findOneAndUpdate(
+      { ...key, status: 'open', updatedAt: { $lt: staleCutoff } },
+      { $set: { status: 'locked', inFlightPredictions: 0, lockedAt: new Date() } },
+      { new: true }
+    ).lean();
+    if (recovered) return recovered;
+
+    if (Date.now() >= deadline) {
+      // Final safe transition if predictions timed out.
+      return OverLock.findOneAndUpdate(
+        key,
+        { $set: { status: 'locked', lockedAt: new Date() } },
+        { upsert: true, new: true }
+      ).lean();
+    }
+
+    await new Promise((r) => setTimeout(r, 8));
+  }
+}
+
+export async function markOverCompleted({ matchId, cycleId, innings, over }) {
+  await OverLock.findOneAndUpdate(
+    { matchId, cycleId, innings, over },
+    { $set: { status: 'completed' } },
+    { upsert: true }
+  );
+}
+
+async function acquirePredictionReservation(key, cycle) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      await OverLock.findOneAndUpdate(
+        { ...key, status: 'open' },
+        {
+          $inc: { inFlightPredictions: 1 },
+          $setOnInsert: { status: 'open', lockedAt: null }
+        },
+        { upsert: true, new: true }
+      ).lean();
+      return true;
+    } catch (err) {
+      if (!isDuplicateKeyError(err)) throw err;
+      const doc = await OverLock.findOne(key).select('status').lean();
+      if (doc?.status === 'completed') {
+        throw new AppError(400, `Over ${key.over} is already completed`, { code: 'PAST_OVER' });
+      }
+      if (doc?.status === 'locked') {
+        const legalCount = await Ball.countDocuments({
+          matchId: key.matchId,
+          cycle,
+          innings: key.innings,
+          over: key.over,
+          legal: true
+        });
+        if (legalCount >= 6) {
+          await markOverCompleted(key).catch(() => {});
+          throw new AppError(400, `Over ${key.over} is already completed`, { code: 'PAST_OVER' });
+        }
+        throw new AppError(409, `Over ${key.over} has already started; predictions are locked`, {
+          code: 'OVER_LOCKED'
+        });
+      }
+      // Concurrent first-time upsert while status is still 'open' — retry cleanly!
+      if (attempt === 5) {
+        throw new AppError(409, `Over ${key.over} is busy; please retry`, {
+          code: 'OVER_LOCKED'
+        });
+      }
+    }
+  }
+  return false;
+}
+
+async function releasePredictionReservation(key) {
+  await OverLock.updateOne(
+    { ...key, inFlightPredictions: { $gt: 0 } },
+    { $inc: { inFlightPredictions: -1 } }
+  ).catch(() => {});
+}
 
 /**
  * Maps total runs scored in an over (bat runs + all extras) to a prediction bucket.
@@ -75,38 +189,47 @@ export async function placePrediction({ userId, matchId, innings, over, bucket }
 
   const cycle = match.cycle || 1;
   const cycleId = match.cycleId || 'legacy';
+  const lockKey = { matchId, cycleId, innings, over };
 
-  // Only inspect balls if predicting within the active innings.
+  // Atomically reserve an open lock slot for this over so first-ball insertion
+  // on ANY server instance cannot race between check and Prediction.create().
   if (innings === currentInnings) {
-    const overBalls = await Ball.find({ matchId, cycle, innings, over })
-      .select('legal')
-      .lean();
-
-    const legalCount = overBalls.filter((b) => b.legal).length;
-    if (legalCount >= 6) {
-      throw new AppError(400, `Over ${over} is already completed`, {
-        code: 'PAST_OVER'
-      });
-    }
-
-    if (overBalls.length > 0) {
-      throw new AppError(409, `Over ${over} has already started; predictions are locked`, {
-        code: 'OVER_LOCKED'
-      });
-    }
-
-    // Check if a later over has already started (edge case if an innings ended early).
-    const laterBall = await Ball.findOne({ matchId, cycle, innings, over: { $gt: over } })
-      .select('_id')
-      .lean();
-    if (laterBall) {
-      throw new AppError(400, `Over ${over} is in the past`, {
-        code: 'PAST_OVER'
-      });
-    }
+    await acquirePredictionReservation(lockKey, cycle);
   }
 
   try {
+    // Only inspect balls if predicting within the active innings.
+    if (innings === currentInnings) {
+      const overBalls = await Ball.find({ matchId, cycle, innings, over })
+        .select('legal')
+        .lean();
+
+      const legalCount = overBalls.filter((b) => b.legal).length;
+      if (legalCount >= 6) {
+        await markOverCompleted(lockKey).catch(() => {});
+        throw new AppError(400, `Over ${over} is already completed`, {
+          code: 'PAST_OVER'
+        });
+      }
+
+      if (overBalls.length > 0) {
+        await OverLock.updateOne(lockKey, { $set: { status: 'locked', lockedAt: new Date() } }).catch(() => {});
+        throw new AppError(409, `Over ${over} has already started; predictions are locked`, {
+          code: 'OVER_LOCKED'
+        });
+      }
+
+      // Check if a later over has already started (edge case if an innings ended early).
+      const laterBall = await Ball.findOne({ matchId, cycle, innings, over: { $gt: over } })
+        .select('_id')
+        .lean();
+      if (laterBall) {
+        throw new AppError(400, `Over ${over} is in the past`, {
+          code: 'PAST_OVER'
+        });
+      }
+    }
+
     // Race-safe: rely on UNIQUE index { userId, matchId, cycleId, innings, over } instead of check-then-insert.
     const doc = await Prediction.create({
       userId,
@@ -138,6 +261,10 @@ export async function placePrediction({ userId, matchId, innings, over, bucket }
       });
     }
     throw err;
+  } finally {
+    if (innings === currentInnings) {
+      await releasePredictionReservation(lockKey);
+    }
   }
 }
 
@@ -230,6 +357,8 @@ export async function scoreCompletedOver({ matchId, cycle = 1, cycleId, innings,
   if (legalCount < 6) {
     return { scored: false, reason: 'over_incomplete' };
   }
+
+  await markOverCompleted({ matchId, cycleId: effectiveCycleId, innings, over }).catch(() => {});
 
   const totalRuns = overBalls.reduce(
     (sum, b) => sum + Number(b.runsBat || 0) + Number(b.extras || 0),

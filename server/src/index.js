@@ -29,7 +29,7 @@ async function main() {
   await seedMatches();
   await reconcileLastSeq();
   const demoMatch = await Match.findById(DEMO_MATCH_ID).select('cycle cycleId').lean();
-  if (demoMatch) {
+  if (demoMatch && config.DEMO_PRUNE_OLD_CYCLES) {
     await pruneOldCycles(DEMO_MATCH_ID, demoMatch.cycle || 1, DEMO_RETENTION_CYCLES, {
       activeCycleId: demoMatch.cycleId || null
     });

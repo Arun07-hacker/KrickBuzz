@@ -2,7 +2,12 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
 import { Match } from '../models/index.js';
-import { getBallsBatchSince, getRecentBalls, REPLAY_BATCH_SIZE } from '../services/matches.js';
+import {
+  getBallsBatchSince,
+  getEarliestBallSeq,
+  getRecentBalls,
+  REPLAY_BATCH_SIZE
+} from '../services/matches.js';
 
 export const WS_CLOSE_BAD_REQUEST = 4000;
 export const WS_CLOSE_UNKNOWN_MATCH = 4004;
@@ -107,6 +112,9 @@ export class MatchWebSocketHub {
       (options.fetchBallsSince
         ? async (matchId, count) => (await options.fetchBallsSince(matchId, 0)).slice(-count)
         : getRecentBalls);
+    this.fetchEarliestSeq =
+      options.fetchEarliestSeq ||
+      (options.fetchBallsSince || options.fetchBallsBatchSince ? null : getEarliestBallSeq);
     this.usingSingleShotReplay = Boolean(options.fetchBallsSince && !options.fetchBallsBatchSince);
     this.events = options.events || matchEvents;
 
@@ -424,6 +432,26 @@ export class MatchWebSocketHub {
           client.lastSentSeq = ball.seq;
         }
       } else {
+        // Explicit stale-cursor signaling: never silently pretend a pruned/archived replay is complete.
+        if (this.fetchEarliestSeq && since >= 0) {
+          const earliestSeq = await this.fetchEarliestSeq(matchId);
+          if (client.closed || ws.readyState !== WebSocket.OPEN) {
+            this.#removeClient(client);
+            return;
+          }
+          if (earliestSeq !== null && earliestSeq > since + 1) {
+            const gapPayload = JSON.stringify({
+              type: 'replay_gap',
+              matchId,
+              requestedSince: since,
+              earliestAvailableSeq: earliestSeq,
+              replayComplete: false,
+              message: `History before seq ${earliestSeq} is unavailable; replaying from seq ${earliestSeq}.`
+            });
+            if (!(await this.#sendReplayWithBackpressure(client, gapPayload, replayDeadline))) return;
+          }
+        }
+
         let cursor = since;
         while (true) {
           if (client.closed || ws.readyState !== WebSocket.OPEN) {

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { apiRequest } from '../api.js';
+import { useAuth } from '../context/AuthContext.jsx';
 
 function urlBase64ToUint8Array(base64String) {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -13,11 +14,11 @@ function urlBase64ToUint8Array(base64String) {
 }
 
 /**
- * Opt-in Web Push wicket alerts toggle (feature-detected, VAPID-backed).
- * Renders nothing when the browser does not support Push API or when the
- * server has no VAPID keys configured (no fake/placeholder buttons).
+ * Opt-in Web Push wicket alerts toggle (feature-detected, authenticated, VAPID-backed).
+ * Renders nothing when Push API is unsupported or server VAPID keys are unset.
  */
 export default function PushToggle({ matchId = 'demo' }) {
+  const { user, token } = useAuth();
   const supported =
     typeof window !== 'undefined' &&
     'serviceWorker' in navigator &&
@@ -27,6 +28,7 @@ export default function PushToggle({ matchId = 'demo' }) {
   const [vapidKey, setVapidKey] = useState(null);
   const [subscribed, setSubscribed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
 
   useEffect(() => {
     if (!supported) return undefined;
@@ -55,20 +57,31 @@ export default function PushToggle({ matchId = 'demo' }) {
 
   async function handleToggle() {
     if (busy) return;
+    if (!user || !token) {
+      setNotice('Sign in to enable wicket alerts.');
+      return;
+    }
+
     setBusy(true);
+    setNotice('');
     try {
       const reg = await navigator.serviceWorker.ready;
       const existing = await reg.pushManager.getSubscription();
       if (existing) {
         await apiRequest('/api/push/unsubscribe', {
           method: 'POST',
+          token,
           body: { endpoint: existing.endpoint }
-        }).catch(() => {});
+        });
         await existing.unsubscribe();
         setSubscribed(false);
+        setNotice('Wicket alerts disabled.');
       } else {
         const perm = await Notification.requestPermission();
-        if (perm !== 'granted') return;
+        if (perm !== 'granted') {
+          setNotice('Notification permission denied in browser settings.');
+          return;
+        }
         const sub = await reg.pushManager.subscribe({
           userVisibleOnly: true,
           applicationServerKey: urlBase64ToUint8Array(vapidKey)
@@ -76,27 +89,49 @@ export default function PushToggle({ matchId = 'demo' }) {
         const json = sub.toJSON();
         await apiRequest('/api/push/subscribe', {
           method: 'POST',
+          token,
           body: { endpoint: json.endpoint, keys: json.keys, matchId }
         });
         setSubscribed(true);
+        setNotice('Wicket alerts enabled.');
       }
-    } catch {
-      // Fail quietly; user can retry.
+    } catch (err) {
+      setNotice(err?.message || 'Could not update wicket alerts.');
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <button
-      type="button"
-      className={`btn-ghost btn-sm ${subscribed ? 'is-subscribed' : ''}`}
-      onClick={handleToggle}
-      disabled={busy}
-      aria-pressed={subscribed}
-      title={subscribed ? 'Disable wicket push alerts' : 'Enable wicket push alerts'}
-    >
-      {subscribed ? 'Alerts On' : 'Alerts'}
-    </button>
+    <span className="push-toggle-wrap">
+      <button
+        type="button"
+        className={`btn-ghost btn-sm ${subscribed ? 'is-subscribed' : ''}`}
+        onClick={handleToggle}
+        disabled={busy}
+        aria-pressed={subscribed}
+        aria-label={
+          !user
+            ? 'Sign in to enable wicket push alerts'
+            : subscribed
+              ? 'Disable wicket push alerts'
+              : 'Enable wicket push alerts'
+        }
+        title={
+          !user
+            ? 'Sign in to enable wicket push alerts'
+            : subscribed
+              ? 'Disable wicket push alerts'
+              : 'Enable wicket push alerts'
+        }
+      >
+        {busy ? 'Saving...' : subscribed ? 'Alerts On' : 'Alerts'}
+      </button>
+      {notice && (
+        <span className="sr-only" role="status" aria-live="polite">
+          {notice}
+        </span>
+      )}
+    </span>
   );
 }

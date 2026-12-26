@@ -864,5 +864,23 @@ describe('Phase 6 APIs, 15+ Golden Ask tests, Innings Summary & WS payloads', ()
     expect(commHalluc.source).toBe('template');
     expect(commHalluc.reason).toBe('invalid_entities');
     expect(commHalluc.text).not.toMatch(/Eden Gardens/i);
+
+    // Partial-name overlap ("Aarav Kohli") MUST be rejected conservatively!
+    const partialOverlap = await generateCommentaryLine({
+      ball: { seq: 2, over: 0, ballInOver: 2, batter: 'Aarav Kulkarni', bowler: 'Sandeep Murthy', runsBat: 4, extras: 0, wicket: false },
+      lang: 'en',
+      provider: async () => 'Aarav Kohli cracks 4!'
+    });
+    expect(partialOverlap.source).toBe('template');
+    expect(partialOverlap.reason).toBe('invalid_entities');
+
+    // Single mid-sentence invented city/surname ("Mumbai", "Kohli's") MUST be rejected!
+    const midSentence = await generateCommentaryLine({
+      ball: { seq: 3, over: 0, ballInOver: 3, batter: 'Aarav Kulkarni', bowler: 'Sandeep Murthy', runsBat: 6, extras: 0, wicket: false },
+      lang: 'en',
+      provider: async () => "Huge 6 in Mumbai off Kohli's bat!"
+    });
+    expect(midSentence.source).toBe('template');
+    expect(midSentence.reason).toBe('invalid_entities');
   });
 });

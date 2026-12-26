@@ -6,7 +6,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { validateBody, validateQuery } from '../middleware/validate.js';
 import {
   DEMO_MATCH_ID,
-  getBallsSince,
+  getBallsReplayInfo,
   getMatchDetails,
   getMatchList,
   getMatchOrThrow,
@@ -64,8 +64,14 @@ matchesRouter.get('/:id', async (req, res, next) => {
 
 matchesRouter.get('/:id/balls', validateQuery(ballsQuerySchema), async (req, res, next) => {
   try {
-    const balls = await getBallsSince(req.params.id, req.query.since, req.query.limit);
-    res.status(200).json({ balls });
+    const info = await getBallsReplayInfo(req.params.id, req.query.since, req.query.limit);
+    const body = { balls: info.balls };
+    if (info.staleCursor) {
+      body.staleCursor = true;
+      body.replayComplete = false;
+      body.earliestAvailableSeq = info.earliestAvailableSeq;
+    }
+    res.status(200).json(body);
   } catch (err) {
     next(err);
   }

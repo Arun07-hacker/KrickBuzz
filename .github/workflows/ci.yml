@@ -10,6 +10,20 @@ jobs:
   test-and-build:
     runs-on: ubuntu-latest
 
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+    env:
+      REDIS_URL: redis://127.0.0.1:6379
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,7 +46,7 @@ jobs:
       - name: Syntax check server source (node --check)
         run: find server/src -name '*.js' -print0 | xargs -0 -n1 node --check
 
-      - name: Run server tests (Vitest + mongodb-memory-server)
+      - name: Run server tests (Vitest + mongodb-memory-server + real Redis)
         run: npm --prefix server test
 
       - name: Run client tests (Vitest + Testing Library)

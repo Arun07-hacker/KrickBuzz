@@ -763,7 +763,9 @@ describe('Phase 7 React components', () => {
     // 1. Initial render with a wicket as the latest ball must NOT flash/shake.
     const { container, rerender } = render(
       <MemoryRouter>
-        <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[wicketBall1]} />
+        <AuthProvider>
+          <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[wicketBall1]} />
+        </AuthProvider>
       </MemoryRouter>
     );
     expect(container.querySelector('.score-card')).not.toHaveClass('hero-flash-wicket');
@@ -771,7 +773,9 @@ describe('Phase 7 React components', () => {
     // 2. Receiving a new higher-seq wicket ball MUST trigger the animation.
     rerender(
       <MemoryRouter>
-        <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[wicketBall1, wicketBall2]} />
+        <AuthProvider>
+          <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[wicketBall1, wicketBall2]} />
+        </AuthProvider>
       </MemoryRouter>
     );
     expect(container.querySelector('.score-card')).toHaveClass('hero-flash-wicket');
@@ -779,7 +783,9 @@ describe('Phase 7 React components', () => {
     // 3. Switching to another match whose latest ball is a wicket must NOT trigger the animation.
     rerender(
       <MemoryRouter>
-        <ScoreboardHeader {...baseProps} activeMatchId="classic-1" match={matchB} recentBalls={[wicketBall1]} />
+        <AuthProvider>
+          <ScoreboardHeader {...baseProps} activeMatchId="classic-1" match={matchB} recentBalls={[wicketBall1]} />
+        </AuthProvider>
       </MemoryRouter>
     );
     expect(container.querySelector('.score-card')).not.toHaveClass('hero-flash-wicket');
@@ -787,12 +793,16 @@ describe('Phase 7 React components', () => {
     // 4. Async initial hydration (empty -> wicket) after match switch must NOT trigger the animation.
     rerender(
       <MemoryRouter>
-        <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[]} />
+        <AuthProvider>
+          <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[]} />
+        </AuthProvider>
       </MemoryRouter>
     );
     rerender(
       <MemoryRouter>
-        <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[wicketBall1]} />
+        <AuthProvider>
+          <ScoreboardHeader {...baseProps} activeMatchId="demo" match={matchA} recentBalls={[wicketBall1]} />
+        </AuthProvider>
       </MemoryRouter>
     );
     expect(container.querySelector('.score-card')).not.toHaveClass('hero-flash-wicket');

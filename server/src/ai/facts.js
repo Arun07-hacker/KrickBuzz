@@ -107,15 +107,21 @@ const ENTITY_STOP_WORDS = new Set([
 ]);
 
 /**
- * Recursively collects lowercase alphabetic name tokens from verified match facts
- * and team/player names so LLM outputs cannot invent people or teams.
+ * Recursively collects lowercase alphabetic tokens AND full multi-word phrases
+ * from verified match facts and team/player names so LLM outputs cannot invent
+ * people, partial-name hybrids (e.g. "Aarav Kohli"), or unsupported venues.
  */
 export function collectAllowedEntities(input, target = new Set()) {
   if (input === null || input === undefined) return target;
 
   if (typeof input === 'string') {
-    for (const tok of input.toLowerCase().split(/[^a-z]+/).filter(Boolean)) {
-      if (tok.length >= 2) target.add(tok);
+    const cleaned = input.trim().toLowerCase().replace(/['’]s\b/g, '');
+    const tokens = cleaned.split(/[^a-z]+/).filter((t) => t.length >= 2);
+    for (const tok of tokens) {
+      target.add(tok);
+    }
+    if (tokens.length >= 2) {
+      target.add(tokens.join(' '));
     }
     return target;
   }
@@ -134,21 +140,52 @@ export function collectAllowedEntities(input, target = new Set()) {
 }
 
 /**
- * Rejects multi-word capitalized proper names (e.g. "Virat Kohli", "Eden Gardens")
- * appearing in LLM text when neither token exists in `allowedEntities`.
+ * Conservatively rejects unsupported proper names in LLM output:
+ * 1. Multi-word capitalized names (e.g. "Virat Kohli", "Eden Gardens", or
+ *    partial-overlap hybrids like "Aarav Kohli") unless the full phrase matches
+ *    OR BOTH tokens are explicitly present in `allowedEntities` (or stop words).
+ * 2. Single mid-sentence capitalized proper names (e.g. "...at Mumbai" or
+ *    "...by Kohli's shot") not present in `allowedEntities` or `ENTITY_STOP_WORDS`.
  */
 export function validateEntityClaims(text, allowedEntities) {
   if (typeof text !== 'string' || !text) return { valid: true, unexpectedEntities: [] };
   const unexpectedEntities = [];
-  const pairRegex = /\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\b/g;
 
+  const norm = (s) => s.toLowerCase().replace(/['’]s$/g, '');
+
+  // 1. Multi-word capitalized proper name pairs (strict: BOTH tokens must be known or stop words).
+  const pairRegex = /\b([A-Z][a-z]+)\s+([A-Z][a-z]+)(?:['’]s)?\b/g;
+  const coveredRanges = [];
   for (const m of text.matchAll(pairRegex)) {
-    const a = m[1].toLowerCase();
-    const b = m[2].toLowerCase();
+    const a = norm(m[1]);
+    const b = norm(m[2]);
+    coveredRanges.push([m.index, m.index + m[0].length]);
+
+    const phrase = `${a} ${b}`;
+    if (allowedEntities.has(phrase)) continue;
+
+    const aOk = ENTITY_STOP_WORDS.has(a) || allowedEntities.has(a);
+    const bOk = ENTITY_STOP_WORDS.has(b) || allowedEntities.has(b);
     if (ENTITY_STOP_WORDS.has(a) && ENTITY_STOP_WORDS.has(b)) continue;
-    if (!allowedEntities.has(a) && !allowedEntities.has(b)) {
-      unexpectedEntities.push(m[0]);
+    // Partial-name overlap ("Aarav Kohli") MUST be rejected!
+    if (!aOk || !bOk) {
+      unexpectedEntities.push(m[0].replace(/['’]s$/g, ''));
     }
+  }
+
+  // 2. Single mid-sentence capitalized words not at start of sentence.
+  const singleRegex = /\b([A-Z][a-z]{2,})(?:['’]s)?\b/g;
+  for (const m of text.matchAll(singleRegex)) {
+    const idx = m.index ?? 0;
+    if (coveredRanges.some(([start, end]) => idx >= start && idx < end)) continue;
+
+    // Skip sentence-initial capitalized words.
+    const prefix = text.slice(0, idx).trimEnd();
+    if (!prefix || /[.!?:\n]$/.test(prefix)) continue;
+
+    const tok = norm(m[1]);
+    if (ENTITY_STOP_WORDS.has(tok) || allowedEntities.has(tok)) continue;
+    unexpectedEntities.push(m[1]);
   }
 
   return {

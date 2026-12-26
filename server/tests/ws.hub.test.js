@@ -202,6 +202,36 @@ describe('WebSocket hub unit tests (Phase 3)', () => {
     }
   });
 
+  it('emits explicit replay_gap event when requested since is older than earliest retained ball', async () => {
+    const server = http.createServer();
+    const hub = attachWebSocketHub(server, {
+      matchExists: async () => true,
+      fetchEarliestSeq: async () => 50,
+      fetchBallsBatchSince: async (_id, since) => [makeBall(50), makeBall(51)].filter((b) => b.seq > since),
+      heartbeatIntervalMs: 60_000
+    });
+
+    const port = await listenRandomPort(server);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=10`);
+    const collector = collectMessages(ws, (msgs) => msgs.length >= 3);
+
+    try {
+      const msgs = await collector.done;
+      expect(msgs[0]).toMatchObject({
+        type: 'replay_gap',
+        matchId: 'demo',
+        requestedSince: 10,
+        earliestAvailableSeq: 50,
+        replayComplete: false
+      });
+      expect(msgs.slice(1).map((m) => m.seq)).toEqual([50, 51]);
+    } finally {
+      ws.close();
+      await hub.close();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
   it('omitting since sends the most recent 20 balls in order, then live balls without dupes', async () => {
     const events = new EventEmitter();
     const recentBalls = Array.from({ length: 25 }, (_, i) => makeBall(i + 1));

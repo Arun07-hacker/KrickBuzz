@@ -36,9 +36,14 @@ const aiModerationSchema = z.object({
  * }} [options]
  */
 export async function runModerationPipeline(rawText, options = {}) {
+  const defaultFailMode = process.env.NODE_ENV === 'production' ? 'closed' : 'local_fallback';
   const failMode =
     options.failMode ||
-    (process.env.MODERATION_AI_FAIL_MODE === 'closed' ? 'closed' : 'local_fallback');
+    (process.env.MODERATION_AI_FAIL_MODE === 'closed'
+      ? 'closed'
+      : process.env.MODERATION_AI_FAIL_MODE === 'local_fallback'
+        ? 'local_fallback'
+        : defaultFailMode);
   // Stage 1: Defensive validation
   if (typeof rawText !== 'string') {
     return { allowed: false, reason: 'Message text must be a string', stage: 'validation', fallback: false };

@@ -3,6 +3,7 @@ import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
 import { Ball, Match } from '../models/index.js';
 import { appendBallAtomic, DEMO_MATCH_ID, pruneOldCycles } from '../services/matches.js';
+import { lockOverForBall, markOverCompleted } from '../services/predictions.js';
 import { DEMO_TEAMS } from '../services/rosters.js';
 import { computeScorecard } from '../services/scorecard.js';
 
@@ -189,15 +190,17 @@ export class MatchSimulator {
         lastSeq: updated.lastSeq
       });
 
-      // Retain current cycle + 2 previous cycles (and prune legacy rows); never modifies lastSeq.
-      await pruneOldCycles(this.matchId, updated.cycle, undefined, {
-        activeCycleId: updated.cycleId
-      }).catch((err) => {
-        logger.warn('Failed to prune old cycles after restart', {
-          matchId: this.matchId,
-          error: err instanceof Error ? err.message : String(err)
+      // Durable replay default: only prune historical cycles when explicitly enabled.
+      if (process.env.DEMO_PRUNE_OLD_CYCLES === 'true') {
+        await pruneOldCycles(this.matchId, updated.cycle, undefined, {
+          activeCycleId: updated.cycleId
+        }).catch((err) => {
+          logger.warn('Failed to prune old cycles after restart', {
+            matchId: this.matchId,
+            error: err instanceof Error ? err.message : String(err)
+          });
         });
-      });
+      }
 
       return updated;
     });
@@ -242,15 +245,17 @@ export class MatchSimulator {
         { new: true }
       ).lean();
 
-      // Retain current cycle + 2 previous cycles (and prune legacy rows); never modifies lastSeq.
-      await pruneOldCycles(this.matchId, match.cycle, undefined, {
-        activeCycleId: match.cycleId
-      }).catch((err) => {
-        logger.warn('Failed to prune old cycles on auto-loop', {
-          matchId: this.matchId,
-          error: err instanceof Error ? err.message : String(err)
+      // Durable replay default: only prune historical cycles when explicitly enabled.
+      if (process.env.DEMO_PRUNE_OLD_CYCLES === 'true') {
+        await pruneOldCycles(this.matchId, match.cycle, undefined, {
+          activeCycleId: match.cycleId
+        }).catch((err) => {
+          logger.warn('Failed to prune old cycles on auto-loop', {
+            matchId: this.matchId,
+            error: err instanceof Error ? err.message : String(err)
+          });
         });
-      });
+      }
     }
 
     const cycle = match.cycle || 1;
@@ -268,6 +273,15 @@ export class MatchSimulator {
     const outcome = pickOutcome(this.rng);
     const wicketKind = outcome.wicket ? pickWicketKind(this.rng) : null;
     const dismissed = outcome.wicket ? st.striker : null;
+
+    // 0. Atomically lock the target over across all instances BEFORE inserting its first ball
+    //    so concurrent prediction submissions serialize cleanly against ball delivery.
+    await lockOverForBall({
+      matchId: this.matchId,
+      cycleId,
+      innings,
+      over: st.over
+    });
 
     // 1. Persist BEFORE broadcasting (atomic seq via $inc + guarded insert retry).
     const ball = await appendBallAtomic(this.matchId, {
@@ -304,6 +318,14 @@ export class MatchSimulator {
     });
 
     // 3. Advance innings / match lifecycle after broadcast.
+    if (outcome.legal && st.ballInOver === 6) {
+      await markOverCompleted({
+        matchId: this.matchId,
+        cycleId,
+        innings,
+        over: st.over
+      }).catch(() => {});
+    }
     const innLegal = st.legalBalls + (outcome.legal ? 1 : 0);
     const innWickets = st.wickets + (outcome.wicket ? 1 : 0);
     const innRuns = st.runs + outcome.runsBat + outcome.extras;

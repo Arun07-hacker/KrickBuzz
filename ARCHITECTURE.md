@@ -87,7 +87,7 @@ No multi-document transactions or change streams are used so the app runs cleanl
 1. `appendBallAtomic()` calls `Match.findOneAndUpdate({ _id: matchId }, { $inc: { lastSeq: 1 } }, { new: true })`.
 2. It inserts the ball using that `seq`, retrying up to 3 times with the **same `seq`** on transient failure. If a retry hits `E11000` because a prior attempt actually committed, it reads and returns the committed document.
 3. On server startup (`index.js`), `reconcileLastSeq()` aggregates `max(seq)` per match from `balls` (`0` if empty) and resets `matches.lastSeq` if a previous crash occurred between `$inc` and insert, then runs `pruneOldCycles()` on `demo`.
-4. **Demo cycle rollover & retention:** Starting a new `demo` cycle (auto-loop or admin `restart`) increments `cycle`, generates a fresh UUID `cycleId`, and **leaves `lastSeq` untouched**. `predictions`, `overResults`, and `summaries` stay isolated per `cycleId` with full history preserved. `pruneOldCycles()` keeps the **current cycle plus the 2 previous ones (3 cycles total, ~800 retained balls)** of `balls` and `overResults`, and prunes legacy-cycle rows (`cycleId: 'legacy'` or missing/null) **only when `activeCycleId` is a non-empty, non-legacy cycle ID** (preventing accidental deletion on upgrading DBs whose `demo` document lacks `cycleId`).
+4. **Demo cycle rollover & durable replay:** Starting a new `demo` cycle (auto-loop or admin `restart`) increments `cycle`, generates a fresh UUID `cycleId`, and **leaves `lastSeq` untouched**. `predictions`, `overResults`, and `summaries` stay isolated per `cycleId` with full history preserved. By default (`DEMO_PRUNE_OLD_CYCLES=false`), **every ball is preserved durably in MongoDB** so reconnect replay never silently loses history across cycles. If an operator explicitly enables `DEMO_PRUNE_OLD_CYCLES=true`, `pruneOldCycles()` retains the current cycle plus the 2 previous ones (without touching `lastSeq`), and both REST (`staleCursor: true`, `replayComplete: false`, `earliestAvailableSeq`) and WS (`{ type: "replay_gap", ... }`) explicitly signal when a requested `since` predates retained history.
 
 ---
 
@@ -150,8 +150,8 @@ Three stages run on `POST /api/matches/:id/chat`:
 Blocked messages return **HTTP 422 `{ error, reason, code }`** and are **never saved or broadcast**.
 
 **Configurable failure policy (`MODERATION_AI_FAIL_MODE`):**
-- **`local_fallback` (default):** If AI moderation is unconfigured, times out, errors, or returns invalid JSON, the server logs a warning and allows messages that pass the deterministic Stage 2 local filter (keeps live fan chat available during AI outages).
-- **`closed`:** If AI moderation is unavailable, fails, or returns malformed JSON, the message is rejected with HTTP `422` (`ai_fail_closed`).
+- **`closed` (default in `NODE_ENV=production`):** If AI moderation is unavailable, fails, times out, or returns malformed JSON, the message is rejected with HTTP `422` (`ai_fail_closed`).
+- **`local_fallback` (default in dev/test, explicit opt-in in prod):** If AI moderation is unavailable, allows messages that pass the deterministic Stage 2 local filter. *Cannot detect novel, obfuscated, or context-dependent abuse outside the local regex list.*
 
 ---
 
@@ -159,17 +159,20 @@ Blocked messages return **HTTP 422 `{ error, reason, code }`** and are **never s
 
 Implemented via `server/src/redis/client.js`, `server/src/middleware/rateLimit.js`, and `server/src/simulator/leader.js`:
 - **Optional in local dev, mandatory in multi-instance production:** Setting `MULTI_INSTANCE=true` with `NODE_ENV=production` fails fast at startup unless `REDIS_URL` is configured.
-- **Redis Pub/Sub bridge (`krikbuzz:match-events`):** Publishes and subscribes all 6 event types (`ball`, `scorecard`, `commentary`, `chat`, `leaderboard`, `summary`), tagging messages with `originInstanceId` so instances never echo-loop their own events.
+- **Redis Pub/Sub bridge (`krikbuzz:match-events`, non-durable):** Publishes and subscribes all 6 event types (`ball`, `scorecard`, `commentary`, `chat`, `leaderboard`, `summary`), tagging messages with `originInstanceId` so instances never echo-loop their own events. Because Redis Pub/Sub is fire-and-forget (non-durable), any missed deliveries during a subscriber disconnect are recovered deterministically from persisted MongoDB `balls` via `since=<lastSeq>` replay.
 - **No sticky sessions required:** Reconnecting clients pass `since=<lastSeq>` and recover deterministically from MongoDB regardless of which node handles the socket.
-- **Shared Redis rate limiters:** `createRateLimiter()` and `createFailureLimiter()` automatically switch to Redis sorted-set Lua sliding windows (covering chat, signup, auth-failure login, and Ask) when Redis is ready, falling back cleanly to in-memory `Map` only if Redis is absent or temporarily unreachable.
-- **Single simulator leader:** `SimulatorLeaderElector` coordinates `demo` simulation via a Redis `SET key id NX PX leaseMs` lock renewed every `leaseMs / 3` with Lua compare-and-renew/release, ensuring exactly one active simulator across instances with automatic failover. Set `SIMULATOR_LEADER=true|false` to override manually.
+- **Shared Redis rate limiters & outage policy:** `createRateLimiter()` and `createFailureLimiter()` use Redis sorted-set Lua sliding windows across instances. When `MULTI_INSTANCE=true` in production and Redis is unavailable, protected rate-limited routes **fail closed with HTTP `503 REDIS_UNAVAILABLE`** (`Retry-After: 5`) rather than falling back to inconsistent per-process counters.
+- **Single simulator leader:** `SimulatorLeaderElector` coordinates `demo` simulation via a Redis `SET key id NX PX leaseMs` lock renewed every `leaseMs / 3` with Lua compare-and-renew/release, and defensively steps down locally if renewal lags past `0.65 * leaseMs` (well before Redis TTL expiry) to avoid split-brain dual leaders.
+- **CI Integration:** `.github/workflows/ci.yml` provisions a real `redis:7-alpine` service container and runs `server/tests/redis.integration.test.js` across two separate server processes.
 
 ---
 
-## 8b. Web Push Wicket Notifications (Bonus — Implemented)
-- `PushSubscription` Mongoose model (unique `endpoint`), `/api/push/vapid-public-key`, `/api/push/subscribe`, and `/api/push/unsubscribe`.
-- `startWicketPushWorker()` listens asynchronously on `matchEvents.on('ball')` and dispatches notifications only on wickets (never blocking WS broadcast), auto-deleting expired `404`/`410` subscriptions.
-- Service worker (`client/public/sw.js`) handles `push` and `notificationclick`; `PushToggle.jsx` renders a feature-detected opt-in button only when VAPID keys are configured.
+## 8b. Web Push Wicket Notifications (Bonus — Hardened)
+- `PushSubscription` Mongoose model (unique `endpoint`, owner-scoped `userId`, `matchId`).
+- `/api/push/subscribe` and `/api/push/unsubscribe` require Bearer auth (`requireAuth`), verify ownership before update/delete (`403` cross-user), validate match existence (`404`), rate-limit `10/min/user` (`429`), and never return raw endpoints or keys.
+- `isAllowedPushEndpoint()` enforces an HTTPS-only SSRF allowlist (Mozilla, FCM, Apple, Windows push services + optional `PUSH_ALLOWED_HOSTS`), rejecting HTTP, IP literals, localhost, private hosts, userinfo, and non-443 ports both on save **and** immediately before outbound sending.
+- `startWicketPushWorker()` dispatches asynchronously only on wickets and deletes stale `404`/`410` subscriptions automatically.
+- Service worker (`client/public/sw.js`) handles `push` and `notificationclick`; `PushToggle.jsx` sends Bearer auth and exposes accessible status messages.
 
 ---
 

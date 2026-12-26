@@ -219,8 +219,8 @@ sequenceDiagram
 | `POST /api/matches/:id/ask` | Public | `200`, `400`, `404`, `429` | `{ question }` → `{ answer, facts, intent, source }` (`60/min/IP`) |
 | `GET /api/matches/:id/summaries` | Public | `200`, `404` | `{ summaries: [...] }` (3 highlights/innings, active `cycleId`) |
 | `GET /api/push/vapid-public-key` | Public | `200` | `{ enabled, publicKey }` for opt-in wicket alerts |
-| `POST /api/push/subscribe` | Public | `201`, `400` | Saves Web Push subscription (`endpoint`, `keys`, `matchId`) |
-| `POST /api/push/unsubscribe` | Public | `200`, `400` | Removes Web Push subscription by `endpoint` |
+| `POST /api/push/subscribe` | Bearer | `201`, `400`, `401`, `403`, `404`, `429` | Owner-scoped, SSRF-allowlisted Web Push subscription (`10/min/user`, never returns endpoint/keys) |
+| `POST /api/push/unsubscribe` | Bearer | `200`, `400`, `401`, `403`, `429` | Owner-verified removal of Web Push subscription |
 | `WS /ws?matchId=<id>&since=<seq>` | Public | Close `4000`/`4004`/`4008` | `since` omitted = latest **20** balls then live; `since=0` = full retained replay; `since=n` = `seq > n` asc |
 
 ---
@@ -301,7 +301,9 @@ npm --prefix client run dev
 | `SIMULATOR_LEADER` | No | No | `auto` | `auto` (Redis lease), `true`, or `false` |
 | `REDIS_URL` | If `MULTI_INSTANCE=true` | **Yes** | `""` | Enables Redis Pub/Sub bridge, shared rate limits, and simulator leader election |
 | `MULTI_INSTANCE` | No | No | `false` | Set `true` in production multi-node deploys (requires `REDIS_URL`) |
-| `MODERATION_AI_FAIL_MODE` | No | No | `local_fallback` | `local_fallback` (keep local rules active on AI outage) or `closed` (return `422` when AI unavailable) |
+| `DEMO_PRUNE_OLD_CYCLES` | No | No | `false` | `false` keeps every ball durably for `seq` replay; `true` enables 3-cycle pruning (emits `replay_gap`/`staleCursor` when cursors predate retained history) |
+| `MODERATION_AI_FAIL_MODE` | No | No | `closed` (prod) / `local_fallback` (dev) | `closed` returns `422` when AI moderation is unavailable; `local_fallback` keeps deterministic local rules active only (explicit opt-in) |
+| `PUSH_ALLOWED_HOSTS` | No | No | `""` | Optional extra HTTPS push service hostnames beyond Mozilla/FCM/Apple/Windows |
 | `VAPID_PUBLIC_KEY` | No | No | `""` | Web Push VAPID public key (enables wicket alerts UI) |
 | `VAPID_PRIVATE_KEY` | No | **Yes** | `""` | Web Push VAPID private key |
 | `VAPID_SUBJECT` | No | No | `mailto:admin@krikbuzz.local` | VAPID contact URI |

@@ -140,4 +140,18 @@ describe('computeScorecard (unit)', () => {
     expect(sc.ballsRemaining).toBe(10); // 12 total - 2 played
     expect(sc.requiredRunRate).toBe(4.8); // 8 / (10/6)
   });
+
+  it('tracks currentBatters, strikeRate, and marks dismissed batter out without crediting non-bowler wickets', () => {
+    const balls = [
+      makeBall({ seq: 1, batter: 'Aarav', nonStriker: 'Rohan', runsBat: 4, legal: true }),
+      makeBall({ seq: 2, batter: 'Aarav', nonStriker: 'Rohan', runsBat: 0, legal: true, wicket: true, wicketKind: 'run out', dismissed: 'Rohan' }),
+      makeBall({ seq: 3, batter: 'Kabir', nonStriker: 'Aarav', runsBat: 1, legal: true })
+    ];
+    const sc = computeScorecard(balls);
+    expect(sc.wickets).toBe(1);
+    expect(sc.bowlers[0].wickets).toBe(0);
+    expect(sc.batters.find((b) => b.name === 'Rohan').out).toBe(true);
+    expect(sc.currentBatters.map((b) => b.name)).toEqual(['Aarav', 'Kabir']);
+    expect(sc.batters.find((b) => b.name === 'Aarav').strikeRate).toBe(200); // 4 runs off 2 balls
+  });
 });

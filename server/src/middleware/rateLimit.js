@@ -41,11 +41,21 @@ async function checkRedisWindow(client, key, windowMs, max, recordHit) {
   return { allowed, retryAfter };
 }
 
+function shouldFailClosedWithoutRedis() {
+  return process.env.NODE_ENV === 'production' && process.env.MULTI_INSTANCE === 'true';
+}
+
 /**
  * Sliding-window rate limiter factory.
  * Uses Redis sorted sets automatically when `REDIS_URL` is configured (or an
- * injected `redisClient` is passed) so limits are shared across instances;
- * falls back cleanly to an in-memory Map in single-instance local dev.
+ * injected `redisClient` is passed) so limits are shared across instances.
+ *
+ * Outage policy:
+ * - Single-instance dev/prod (`MULTI_INSTANCE !== 'true'`): falls back cleanly
+ *   to an in-memory Map.
+ * - Multi-instance production (`MULTI_INSTANCE === 'true'` and `NODE_ENV === 'production'`):
+ *   fails closed with HTTP 503 (`REDIS_UNAVAILABLE`) instead of silently using
+ *   inconsistent per-process limits.
  */
 export function createRateLimiter({
   windowMs,
@@ -53,7 +63,8 @@ export function createRateLimiter({
   keyFn,
   message = 'Too many requests',
   prefix = 'rl',
-  redisClient = null
+  redisClient = null,
+  requireRedis = null
 }) {
   const hits = new Map();
   let warnedFallback = false;
@@ -74,6 +85,7 @@ export function createRateLimiter({
   return async function rateLimitMiddleware(req, res, next) {
     const rawKey = keyFn(req);
     const activeRedis = redisClient || getRedisCommandClient();
+    const failClosed = requireRedis ?? shouldFailClosedWithoutRedis();
 
     if (activeRedis) {
       try {
@@ -96,6 +108,14 @@ export function createRateLimiter({
         next();
         return;
       } catch (err) {
+        if (failClosed) {
+          res.set('Retry-After', '5');
+          res.status(503).json({
+            error: 'Rate limit service temporarily unavailable',
+            code: 'REDIS_UNAVAILABLE'
+          });
+          return;
+        }
         if (!warnedFallback) {
           warnedFallback = true;
           logger.warn('Redis rate limiter unavailable; falling back to local memory', {
@@ -104,6 +124,13 @@ export function createRateLimiter({
           });
         }
       }
+    } else if (failClosed) {
+      res.set('Retry-After', '5');
+      res.status(503).json({
+        error: 'Rate limit service temporarily unavailable',
+        code: 'REDIS_UNAVAILABLE'
+      });
+      return;
     }
 
     const now = Date.now();

@@ -412,4 +412,79 @@ describe('Predictions & Leaderboard contract + race tests (Phase 4)', () => {
     expect(res.status).toBe(400);
     expect(res.body.code).toBe('FUTURE_INNINGS');
   });
+
+  it('serializes predictions against first-ball lock and duplicate races across two app instances', async () => {
+    const appB = createApp();
+    const raceOver = 5;
+    const matchDoc = await Match.findById(DEMO_MATCH_ID).lean();
+    const cycle = matchDoc.cycle || 1;
+    const cycleId = matchDoc.cycleId || 'legacy';
+
+    // 1. Race duplicate submissions from TWO separate Express app instances.
+    const dupRace = await Promise.all([
+      request(app)
+        .post(`/api/matches/${DEMO_MATCH_ID}/predictions`)
+        .set('Authorization', `Bearer ${fanB.token}`)
+        .send({ innings: 1, over: raceOver, bucket: '0-5' }),
+      request(appB)
+        .post(`/api/matches/${DEMO_MATCH_ID}/predictions`)
+        .set('Authorization', `Bearer ${fanB.token}`)
+        .send({ innings: 1, over: raceOver, bucket: '6-10' }),
+      request(app)
+        .post(`/api/matches/${DEMO_MATCH_ID}/predictions`)
+        .set('Authorization', `Bearer ${fanB.token}`)
+        .send({ innings: 1, over: raceOver, bucket: '11+' }),
+      request(appB)
+        .post(`/api/matches/${DEMO_MATCH_ID}/predictions`)
+        .set('Authorization', `Bearer ${fanB.token}`)
+        .send({ innings: 1, over: raceOver, bucket: '0-5' })
+    ]);
+    const dupStatuses = dupRace.map((r) => r.status);
+    expect(dupStatuses.filter((s) => s === 201)).toHaveLength(1);
+    expect(dupStatuses.filter((s) => s === 409)).toHaveLength(3);
+
+    // 2. Race prediction submission against atomic first-ball lock on over 6.
+    const lockOver = 6;
+    const raceUser = (
+      await request(app).post('/api/auth/signup').send({
+        email: 'lockrace@example.com',
+        password: 'Password123!',
+        name: 'Lock Racer'
+      })
+    ).body;
+
+    const { lockOverForBall } = await import('../src/services/predictions.js');
+    const [predResult] = await Promise.all([
+      request(appB)
+        .post(`/api/matches/${DEMO_MATCH_ID}/predictions`)
+        .set('Authorization', `Bearer ${raceUser.token}`)
+        .send({ innings: 1, over: lockOver, bucket: '6-10' }),
+      (async () => {
+        await lockOverForBall({ matchId: DEMO_MATCH_ID, cycleId, innings: 1, over: lockOver });
+        await appendBallAtomic(DEMO_MATCH_ID, {
+          cycle,
+          cycleId,
+          innings: 1,
+          over: lockOver,
+          ballInOver: 1,
+          legal: true,
+          batter: 'Aarav',
+          bowler: 'Sandeep',
+          runsBat: 1,
+          extras: 0,
+          wicket: false
+        });
+      })()
+    ]);
+
+    // Either prediction cleanly committed BEFORE the lock (201) OR was cleanly rejected AFTER (409).
+    expect([201, 409]).toContain(predResult.status);
+
+    // Subsequent prediction after the lock MUST always return 409.
+    const afterLock = await request(app)
+      .post(`/api/matches/${DEMO_MATCH_ID}/predictions`)
+      .set('Authorization', `Bearer ${fanC.token}`)
+      .send({ innings: 1, over: lockOver, bucket: '6-10' });
+    expect(afterLock.status).toBe(409);
+  });
 });

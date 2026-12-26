@@ -45,7 +45,14 @@ const envSchema = z
       .string()
       .optional()
       .transform((v) => v === 'true'),
-    MODERATION_AI_FAIL_MODE: z.enum(['local_fallback', 'closed']).default('local_fallback'),
+    // Default false: preserve every ball for durable sequence-based replay across cycles.
+    // Set true only if an external archive holds older deliveries.
+    DEMO_PRUNE_OLD_CYCLES: z
+      .string()
+      .optional()
+      .transform((v) => v === 'true'),
+    MODERATION_AI_FAIL_MODE: z.enum(['local_fallback', 'closed']).optional(),
+    PUSH_ALLOWED_HOSTS: z.string().optional(),
     VAPID_PUBLIC_KEY: z.string().optional(),
     VAPID_PRIVATE_KEY: z.string().optional(),
     VAPID_SUBJECT: z.string().default('mailto:admin@krikbuzz.local'),

@@ -599,4 +599,37 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
     expect(negSince.status).toBe(200);
     expect(negSince.body.balls.map((b) => b.seq)).toEqual([1, 2, 3]);
   });
+
+  it('signals staleCursor explicitly when history before requested since is unavailable', async () => {
+    const staleMatchId = 'stale-cursor-test';
+    await Match.create({
+      _id: staleMatchId,
+      title: 'Stale Cursor Test',
+      teams: {
+        teamA: 'A', teamB: 'B', teamAShort: 'A', teamBShort: 'B', innings1Team: 'A', innings2Team: 'B'
+      },
+      status: 'live',
+      format: 20,
+      lastSeq: 12,
+      cycle: 2,
+      currentInnings: 1
+    });
+    await Ball.insertMany([
+      { matchId: staleMatchId, seq: 10, cycle: 2, innings: 1, over: 0, ballInOver: 1, legal: true, batter: 'A', bowler: 'B', runsBat: 1, extras: 0, wicket: false },
+      { matchId: staleMatchId, seq: 11, cycle: 2, innings: 1, over: 0, ballInOver: 2, legal: true, batter: 'A', bowler: 'B', runsBat: 2, extras: 0, wicket: false },
+      { matchId: staleMatchId, seq: 12, cycle: 2, innings: 1, over: 0, ballInOver: 3, legal: true, batter: 'A', bowler: 'B', runsBat: 4, extras: 0, wicket: false }
+    ]);
+
+    const staleRes = await request(app).get(`/api/matches/${staleMatchId}/balls?since=5`);
+    expect(staleRes.status).toBe(200);
+    expect(staleRes.body.staleCursor).toBe(true);
+    expect(staleRes.body.replayComplete).toBe(false);
+    expect(staleRes.body.earliestAvailableSeq).toBe(10);
+    expect(staleRes.body.balls.map((b) => b.seq)).toEqual([10, 11, 12]);
+
+    const exactRes = await request(app).get(`/api/matches/${staleMatchId}/balls?since=9`);
+    expect(exactRes.status).toBe(200);
+    expect(exactRes.body.staleCursor).toBeUndefined();
+    expect(exactRes.body.balls.map((b) => b.seq)).toEqual([10, 11, 12]);
+  });
 });

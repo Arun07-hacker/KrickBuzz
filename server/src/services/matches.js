@@ -456,10 +456,39 @@ export async function getBallsBatchSince(matchId, since = 0, batchSize = REPLAY_
   return docs.map(serializeBall);
 }
 
+/**
+ * Returns the earliest retained sequence number for `matchId` (null if no balls exist).
+ */
+export async function getEarliestBallSeq(matchId) {
+  const doc = await Ball.findOne({ matchId }).sort({ seq: 1 }).select('seq').lean();
+  return doc ? doc.seq : null;
+}
+
 export async function getBallsSince(matchId, since = 0, limit = MAX_BALLS_LIMIT) {
   await getMatchOrThrow(matchId);
   const safeLimit = Math.max(1, Math.min(MAX_BALLS_LIMIT, Math.floor(limit)));
   return getBallsBatchSince(matchId, since, safeLimit);
+}
+
+/**
+ * Returns balls after `since` along with stale-cursor / truncation metadata so
+ * clients never mistake a partial replay (after archival/pruning) for complete.
+ */
+export async function getBallsReplayInfo(matchId, since = 0, limit = MAX_BALLS_LIMIT) {
+  await getMatchOrThrow(matchId);
+  const safeLimit = Math.max(1, Math.min(MAX_BALLS_LIMIT, Math.floor(limit)));
+  const [earliestSeq, balls] = await Promise.all([
+    getEarliestBallSeq(matchId),
+    getBallsBatchSince(matchId, since, safeLimit)
+  ]);
+  const staleCursor =
+    earliestSeq !== null && since >= 0 && earliestSeq > since + 1;
+  return {
+    balls,
+    earliestAvailableSeq: earliestSeq,
+    staleCursor,
+    replayComplete: !staleCursor
+  };
 }
 
 /**

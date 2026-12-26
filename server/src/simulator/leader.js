@@ -45,6 +45,7 @@ export class SimulatorLeaderElector {
     this.onAcquire = onAcquire;
     this.onRelease = onRelease;
     this.isLeader = false;
+    this.lastRenewedAt = 0;
     this.timer = null;
     this.stopped = false;
   }
@@ -76,12 +77,19 @@ export class SimulatorLeaderElector {
     if (this.stopped || !this.redisClient) return;
     try {
       if (this.isLeader) {
+        // Step down defensively BEFORE Redis lease TTL expires if renewal lagged too long.
+        if (this.lastRenewedAt > 0 && Date.now() - this.lastRenewedAt >= Math.floor(this.leaseMs * 0.65)) {
+          await this.#loseLeadership();
+          return;
+        }
         const renewed = await this.redisClient.eval(RENEW_LUA, {
           keys: [this.lockKey],
           arguments: [this.instanceId, String(this.leaseMs)]
         });
         if (!renewed) {
           await this.#loseLeadership();
+        } else {
+          this.lastRenewedAt = Date.now();
         }
       } else {
         const acquired = await this.redisClient.set(this.lockKey, this.instanceId, {
@@ -89,6 +97,7 @@ export class SimulatorLeaderElector {
           PX: this.leaseMs
         });
         if (acquired === 'OK' || acquired === true) {
+          this.lastRenewedAt = Date.now();
           await this.#becomeLeader();
         }
       }

@@ -245,4 +245,28 @@ describe('Redis Pub/Sub bridge, shared rate limits, and leader election', () => 
       await electorB.stop();
     }
   });
+
+  it('fails closed with 503 when MULTI_INSTANCE=true in production and Redis is unavailable', async () => {
+    const limiter = createRateLimiter({
+      windowMs: 10_000,
+      max: 5,
+      prefix: 'chat-strict',
+      keyFn: () => 'u1',
+      requireRedis: true,
+      redisClient: {
+        eval: async () => {
+          throw new Error('ECONNREFUSED');
+        }
+      }
+    });
+    const res = makeMockRes();
+    let nextCalled = false;
+    await limiter({}, res, () => {
+      nextCalled = true;
+    });
+    expect(nextCalled).toBe(false);
+    expect(res.statusCode).toBe(503);
+    expect(res.body.code).toBe('REDIS_UNAVAILABLE');
+    expect(res.headers['Retry-After']).toBe('5');
+  });
 });
