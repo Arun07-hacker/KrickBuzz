@@ -1,6 +1,61 @@
 import { getConfig } from '../config.js';
 import { logger } from '../logger.js';
 
+const DEFAULT_COOLDOWN_STEPS_MS = [60_000, 300_000, 900_000]; // 1m -> 5m -> 15m
+const globalCooldownState = { until: 0, consecutive429s: 0 };
+
+/**
+ * Returns true while the shared Gemini HTTP 429 circuit breaker is open.
+ */
+export function isGeminiCoolingDown(now = Date.now(), state = globalCooldownState) {
+  return now < state.until;
+}
+
+/**
+ * Returns remaining milliseconds in the active cooldown (0 when closed).
+ */
+export function getGeminiCooldownRemainingMs(now = Date.now(), state = globalCooldownState) {
+  return Math.max(0, state.until - now);
+}
+
+/**
+ * Opens or extends the shared Gemini HTTP 429 cooldown window with
+ * exponential backoff (1m -> 5m -> 15m). Logs once per cooldown window so
+ * concurrent 429 responses never spam server logs.
+ */
+export function triggerGeminiCooldown({ cooldownMs, state = globalCooldownState, meta = {} } = {}) {
+  const now = Date.now();
+  const alreadyActive = now < state.until;
+  const effectiveCooldownMs =
+    typeof cooldownMs === 'number'
+      ? cooldownMs
+      : DEFAULT_COOLDOWN_STEPS_MS[Math.min(state.consecutive429s, DEFAULT_COOLDOWN_STEPS_MS.length - 1)];
+
+  if (!(effectiveCooldownMs > 0)) return false;
+
+  if (!alreadyActive) {
+    state.consecutive429s += 1;
+  }
+  state.until = Math.max(state.until, now + effectiveCooldownMs);
+
+  if (!alreadyActive) {
+    logger.warn('Entering global Gemini cooldown after HTTP 429', {
+      ...meta,
+      cooldownMs: effectiveCooldownMs,
+      consecutive429s: state.consecutive429s
+    });
+  }
+  return !alreadyActive;
+}
+
+/**
+ * Resets the global Gemini HTTP 429 cooldown and backoff counter.
+ */
+export function resetGeminiCooldown(state = globalCooldownState) {
+  state.until = 0;
+  state.consecutive429s = 0;
+}
+
 /**
  * Small, provider-swappable LLM wrapper built on native fetch (zero extra deps).
  * Every call enforces a hard AbortController timeout and fails cleanly so callers
@@ -62,6 +117,15 @@ export async function callGeminiText({
     throw err;
   }
 
+  if (isGeminiCoolingDown()) {
+    const remainingMs = getGeminiCooldownRemainingMs();
+    const err = new Error(`Gemini API in HTTP 429 cooldown (${Math.ceil(remainingMs / 1000)}s remaining)`);
+    err.code = 'LLM_COOLDOWN';
+    err.status = 429;
+    err.cooldownRemainingMs = remainingMs;
+    throw err;
+  }
+
   const model = config.GEMINI_MODEL || 'gemini-3.8-flash';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
@@ -90,6 +154,9 @@ export async function callGeminiText({
 
     if (!res.ok) {
       const message = await parseGeminiHttpError(res, apiKey);
+      if (res.status === 429) {
+        triggerGeminiCooldown({ meta: { model } });
+      }
       const err = new Error(message);
       err.code = 'LLM_HTTP_ERROR';
       err.status = res.status;
@@ -107,6 +174,10 @@ export async function callGeminiText({
       const err = new Error('Empty response from Gemini API');
       err.code = 'LLM_EMPTY_RESPONSE';
       throw err;
+    }
+
+    if (globalCooldownState.consecutive429s > 0 || globalCooldownState.until > 0) {
+      resetGeminiCooldown();
     }
 
     return text;

@@ -1,5 +1,5 @@
 import { collectAllowedNumbers, validateNumericalClaims } from '../ai/facts.js';
-import { callGeminiText, withTimeout } from '../ai/llm.js';
+import { callGeminiText, isGeminiCoolingDown, withTimeout } from '../ai/llm.js';
 import { isDuplicateKeyError } from '../errors.js';
 import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
@@ -122,7 +122,7 @@ export async function generateInningsSummary({
     timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout >= 50 ? envTimeout : 6000);
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
 
-  if (provider || geminiKey) {
+  if ((provider || geminiKey) && (provider || !isGeminiCoolingDown())) {
     const allowedNumbers = collectAllowedNumbers({ facts, highlights });
     const llmFn = provider || defaultSummaryProvider;
     try {
@@ -142,11 +142,13 @@ export async function generateInningsSummary({
         source = 'ai';
       }
     } catch (err) {
-      logger.warn('Summary LLM failed or timed out; using deterministic fallback', {
-        matchId,
-        innings,
-        error: err instanceof Error ? err.message : String(err)
-      });
+      if (err?.code !== 'LLM_COOLDOWN') {
+        logger.warn('Summary LLM failed or timed out; using deterministic fallback', {
+          matchId,
+          innings,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
     }
   }
 

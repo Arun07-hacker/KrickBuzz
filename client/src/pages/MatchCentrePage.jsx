@@ -173,10 +173,38 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
             return next;
           });
           announceBall(ball);
-          void refreshMatchDetails();
+          // Only refetch full match metadata when a new simulator cycle starts;
+          // live scoreboard numbers arrive directly via WS `type: "scorecard"`.
+          if (
+            ball.cycleId &&
+            ball.cycleId !== 'legacy' &&
+            activeCycleIdRef.current &&
+            ball.cycleId !== activeCycleIdRef.current
+          ) {
+            void refreshMatchDetails();
+          }
         },
         [announceBall, refreshMatchDetails]
       ),
+      onScorecard: useCallback((msg) => {
+        if (!msg.scorecard) return;
+        if (
+          msg.cycleId &&
+          msg.cycleId !== 'legacy' &&
+          activeCycleIdRef.current &&
+          msg.cycleId !== activeCycleIdRef.current
+        ) {
+          return;
+        }
+        setMatch((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            scorecard: msg.scorecard,
+            currentInnings: msg.scorecard.innings ?? prev.currentInnings
+          };
+        });
+      }, []),
       onCommentary: useCallback((msg) => {
         setBalls((prev) =>
           prev.map((b) =>
@@ -229,7 +257,9 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
           }
           return [...prev, msg.summary].sort((a, b) => a.innings - b.innings);
         });
-      }, [])
+        // Refresh match metadata once at innings end / match completion (target, status, resultText).
+        void refreshMatchDetails();
+      }, [refreshMatchDetails])
     });
 
   const loadInitialData = useCallback(async () => {

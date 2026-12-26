@@ -5,7 +5,14 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
-import { callGeminiText, parseGeminiHttpError } from '../src/ai/llm.js';
+import {
+  callGeminiText,
+  getGeminiCooldownRemainingMs,
+  isGeminiCoolingDown,
+  parseGeminiHttpError,
+  resetGeminiCooldown,
+  triggerGeminiCooldown
+} from '../src/ai/llm.js';
 import { createApp } from '../src/app.js';
 import { collectAllowedNumbers, extractNumbers, validateNumericalClaims } from '../src/ai/facts.js';
 import { resetConfigCache } from '../src/config.js';
@@ -22,8 +29,11 @@ import {
   CommentaryQueue,
   generateCommentaryLine,
   getOrGenerateCommentary,
-  resetCommentaryCooldown
+  isKeyMomentBall,
+  resetCommentaryCooldown,
+  startCommentaryWorker
 } from '../src/services/commentary.js';
+import { runModerationPipeline } from '../src/services/moderation.js';
 import { appendBallAtomic, CLASSIC_MATCH_ID, DEMO_MATCH_ID, seedMatches } from '../src/services/matches.js';
 import { generateInningsSummary } from '../src/services/summaries.js';
 import { attachWebSocketHub } from '../src/ws/hub.js';
@@ -557,9 +567,9 @@ describe('Phase 6 APIs, 15+ Golden Ask tests, Innings Summary & WS payloads', ()
       queue.enqueue({ matchId: 'demo', ball: { ...base, seq: 102 }, lang: 'en' });
       await new Promise((r) => setTimeout(r, 80));
 
-      // Two concurrent 429s should emit the "Entering AI commentary cooldown" log only ONCE.
+      // Two concurrent 429s should emit the global cooldown log only ONCE.
       const cooldownLogs = warnSpy.mock.calls.filter(
-        ([msg]) => msg === 'Entering AI commentary cooldown after HTTP 429'
+        ([msg]) => msg === 'Entering global Gemini cooldown after HTTP 429'
       );
       expect(cooldownLogs).toHaveLength(1);
 
@@ -583,6 +593,121 @@ describe('Phase 6 APIs, 15+ Golden Ask tests, Innings Summary & WS payloads', ()
     } finally {
       warnSpy.mockRestore();
       resetCommentaryCooldown();
+    }
+  });
+
+  it('global Gemini 429 cooldown uses 1m->5m->15m backoff, resets on success, and guards all callers', async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    const prevFetch = globalThis.fetch;
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    process.env.GEMINI_API_KEY = 'TEST_GLOBAL_COOLDOWN_KEY';
+    resetConfigCache();
+    resetGeminiCooldown();
+
+    let fetchCalls = 0;
+    try {
+      // First 429 -> 1 min (60,000 ms)
+      triggerGeminiCooldown({ meta: { test: 1 } });
+      expect(isGeminiCoolingDown()).toBe(true);
+      const rem1 = getGeminiCooldownRemainingMs();
+      expect(rem1).toBeGreaterThan(50_000);
+      expect(rem1).toBeLessThanOrEqual(60_000);
+
+      // callGeminiText must fail fast with LLM_COOLDOWN and zero HTTP calls.
+      globalThis.fetch = async () => {
+        fetchCalls += 1;
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Recovered!' }] } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+      await expect(callGeminiText({ prompt: 'Hi', timeoutMs: 1000 })).rejects.toMatchObject({
+        code: 'LLM_COOLDOWN',
+        status: 429
+      });
+      expect(fetchCalls).toBe(0);
+
+      // All callers (Ask, Summary, Moderation) must skip Gemini silently during cooldown.
+      const askRes = await askMatch({ matchId: CLASSIC_MATCH_ID, question: 'What is the score?' });
+      expect(askRes.source).toBe('template');
+      const sumRes = await generateInningsSummary({ matchId: CLASSIC_MATCH_ID, innings: 2, cycle: 1 });
+      expect(sumRes.summary.source).toBe('template');
+      const modRes = await runModerationPipeline('Great bowling today!');
+      expect(modRes.allowed).toBe(true);
+      expect(modRes.stage).toBe('local_only');
+      expect(fetchCalls).toBe(0);
+
+      // Second consecutive 429 window -> 5 min (300,000 ms), third -> 15 min (900,000 ms).
+      const isolatedState = { until: 0, consecutive429s: 1 };
+      triggerGeminiCooldown({ state: isolatedState });
+      expect(getGeminiCooldownRemainingMs(Date.now(), isolatedState)).toBeGreaterThan(290_000);
+      isolatedState.until = 0;
+      triggerGeminiCooldown({ state: isolatedState });
+      expect(getGeminiCooldownRemainingMs(Date.now(), isolatedState)).toBeGreaterThan(890_000);
+
+      // Once cooldown expires, a 200 response resets consecutive429s back to 0.
+      resetGeminiCooldown();
+      const ok = await callGeminiText({ prompt: 'Hi', timeoutMs: 1000 });
+      expect(ok).toBe('Recovered!');
+      expect(fetchCalls).toBe(1);
+      expect(isGeminiCoolingDown()).toBe(false);
+    } finally {
+      globalThis.fetch = prevFetch;
+      warnSpy.mockRestore();
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+      resetConfigCache();
+      resetGeminiCooldown();
+    }
+  });
+
+  it('startCommentaryWorker only calls LLM on key moments (4, 6, wicket) by default', async () => {
+    resetGeminiCooldown();
+    const events = new EventEmitter();
+    const emitted = [];
+    events.on('commentary', (c) => emitted.push(c));
+
+    let providerCalls = 0;
+    const worker = startCommentaryWorker({
+      events,
+      persistFn: async () => {},
+      provider: async () => {
+        providerCalls += 1;
+        return 'What a huge boundary shot!';
+      }
+    });
+
+    try {
+      const base = { over: 0, ballInOver: 1, batter: 'Aarav', bowler: 'Sandeep', extras: 0, wicket: false };
+      expect(isKeyMomentBall({ ...base, runsBat: 0 })).toBe(false);
+      expect(isKeyMomentBall({ ...base, runsBat: 1 })).toBe(false);
+      expect(isKeyMomentBall({ ...base, runsBat: 4 })).toBe(true);
+      expect(isKeyMomentBall({ ...base, runsBat: 6 })).toBe(true);
+      expect(isKeyMomentBall({ ...base, runsBat: 0, wicket: true })).toBe(true);
+
+      // Routine balls (dot, single, double) -> template only, 0 LLM calls.
+      events.emit('ball', { matchId: 'demo', ball: { ...base, seq: 1, runsBat: 0 } });
+      events.emit('ball', { matchId: 'demo', ball: { ...base, seq: 2, runsBat: 1 } });
+      events.emit('ball', { matchId: 'demo', ball: { ...base, seq: 3, runsBat: 2 } });
+      // Key moments (4, 6, wicket) -> invoke LLM provider.
+      events.emit('ball', { matchId: 'demo', ball: { ...base, seq: 4, runsBat: 4 } });
+      events.emit('ball', { matchId: 'demo', ball: { ...base, seq: 5, runsBat: 6 } });
+      events.emit('ball', { matchId: 'demo', ball: { ...base, seq: 6, runsBat: 0, wicket: true } });
+
+      await new Promise((r) => setTimeout(r, 60));
+      expect(providerCalls).toBe(3);
+      expect(emitted).toHaveLength(6);
+      const bySeq = new Map(emitted.map((e) => [e.seq, e.source]));
+      expect(bySeq.get(1)).toBe('template');
+      expect(bySeq.get(2)).toBe('template');
+      expect(bySeq.get(3)).toBe('template');
+      expect(bySeq.get(4)).toBe('ai');
+      expect(bySeq.get(5)).toBe('ai');
+      expect(bySeq.get(6)).toBe('ai');
+    } finally {
+      worker.stop();
+      resetGeminiCooldown();
     }
   });
 });

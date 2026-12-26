@@ -1,5 +1,11 @@
 import { collectAllowedNumbers, validateNumericalClaims } from '../ai/facts.js';
-import { callGeminiText, withTimeout } from '../ai/llm.js';
+import {
+  callGeminiText,
+  isGeminiCoolingDown,
+  resetGeminiCooldown,
+  triggerGeminiCooldown,
+  withTimeout
+} from '../ai/llm.js';
 import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
 import { Ball } from '../models/index.js';
@@ -187,47 +193,49 @@ export async function generateCommentaryLine({
   }
 }
 
-const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000;
-const sharedCooldownState = { until: 0 };
-
 /**
  * Resets the shared HTTP 429 cooldown state (used by tests for isolation).
  */
 export function resetCommentaryCooldown() {
-  sharedCooldownState.until = 0;
+  resetGeminiCooldown();
 }
 
-function isCooldownActive(state = sharedCooldownState, now = Date.now()) {
-  return now < state.until;
+/**
+ * Identifies high-impact deliveries worthy of an LLM commentary call
+ * (boundaries and wickets), cutting routine-ball API volume by ~70-80%.
+ */
+export function isKeyMomentBall(ball) {
+  if (!ball) return false;
+  if (ball.wicket || ball.isWicket) return true;
+  const runsBat = Number(ball.runsBat || 0);
+  return runsBat === 4 || runsBat === 6;
 }
 
-function triggerRateLimitCooldown(state, cooldownMs, meta = {}) {
-  if (!(cooldownMs > 0)) return false;
-  const now = Date.now();
-  const alreadyActive = now < state.until;
-  state.until = Math.max(state.until, now + cooldownMs);
-  if (!alreadyActive) {
-    logger.warn('Entering AI commentary cooldown after HTTP 429', {
-      ...meta,
-      cooldownMs
-    });
-  }
-  return !alreadyActive;
+function isCooldownActive(state) {
+  return state ? Date.now() < state.until : isGeminiCoolingDown();
+}
+
+function recordQueue429(state, explicitCooldownMs, meta = {}) {
+  return triggerGeminiCooldown({
+    ...(typeof explicitCooldownMs === 'number' ? { cooldownMs: explicitCooldownMs } : {}),
+    ...(state ? { state } : {}),
+    meta
+  });
 }
 
 /**
  * Bounded-concurrency, bounded-queue async worker for ball commentary.
  * Prevents slow LLM calls from starving later deliveries or growing memory
  * unboundedly under load. Dropped jobs fall back immediately to templates.
- * Also applies a shared cooldown circuit breaker after HTTP 429 responses so
- * free-tier quota exhaustion never spams the provider or server logs.
+ * Also shares the global Gemini HTTP 429 circuit breaker with exponential
+ * backoff so free-tier quota exhaustion never spams the provider or logs.
  */
 export class CommentaryQueue {
   constructor(options = {}) {
     this.concurrency = options.concurrency ?? 2;
     this.maxQueueSize = options.maxQueueSize ?? 50;
-    this.rateLimitCooldownMs = options.rateLimitCooldownMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS;
-    this.cooldownState = options.cooldownState || sharedCooldownState;
+    this.rateLimitCooldownMs = options.rateLimitCooldownMs;
+    this.cooldownState = options.cooldownState || null;
     this.provider = options.provider;
     this.timeoutMs = options.timeoutMs;
     this.persistFn = options.persistFn || defaultPersistCommentary;
@@ -236,19 +244,15 @@ export class CommentaryQueue {
     this.active = 0;
   }
 
-  get llmCooldownUntil() {
-    return this.cooldownState.until;
-  }
-
-  set llmCooldownUntil(value) {
-    this.cooldownState.until = Number(value) || 0;
+  emitTemplate({ matchId, ball, score = null, lang = 'en', reason = 'routine_ball' }) {
+    const text = buildTemplateCommentary(ball, score, lang);
+    void this.#finalize(matchId, ball.seq, lang, text, 'template');
+    return { queued: false, fallback: true, reason };
   }
 
   enqueue({ matchId, ball, score = null, lang = 'en' }) {
     if (isCooldownActive(this.cooldownState)) {
-      const text = buildTemplateCommentary(ball, score, lang);
-      void this.#finalize(matchId, ball.seq, lang, text, 'template');
-      return { queued: false, fallback: true, reason: 'rate_limit_cooldown' };
+      return this.emitTemplate({ matchId, ball, score, lang, reason: 'rate_limit_cooldown' });
     }
 
     if (this.queue.length >= this.maxQueueSize) {
@@ -287,7 +291,8 @@ export class CommentaryQueue {
       timeoutMs: this.timeoutMs
     });
     if (result.status === 429) {
-      triggerRateLimitCooldown(this.cooldownState, this.rateLimitCooldownMs, {
+      recordQueue429(this.cooldownState, this.rateLimitCooldownMs, {
+        source: 'commentary',
         matchId: job.matchId,
         seq: job.ball.seq
       });
@@ -335,7 +340,7 @@ export async function getOrGenerateCommentary({
     return { seq, lang: safeLang, text: cachedText, source: 'cache', cached: true };
   }
 
-  if (isCooldownActive(sharedCooldownState)) {
+  if (isGeminiCoolingDown()) {
     return {
       seq,
       lang: safeLang,
@@ -352,10 +357,8 @@ export async function getOrGenerateCommentary({
     timeoutMs
   });
   if (generated.status === 429) {
-    triggerRateLimitCooldown(sharedCooldownState, DEFAULT_RATE_LIMIT_COOLDOWN_MS, {
-      matchId,
-      seq,
-      lang: safeLang
+    triggerGeminiCooldown({
+      meta: { source: 'commentary_ondemand', matchId, seq, lang: safeLang }
     });
   }
   await defaultPersistCommentary({ matchId, seq, lang: safeLang, text: generated.text });
@@ -369,11 +372,16 @@ export async function getOrGenerateCommentary({
 export function startCommentaryWorker(options = {}) {
   const events = options.events || matchEvents;
   const worker = new CommentaryQueue(options);
+  const keyMomentsOnly = options.keyMomentsOnly ?? true;
 
   const onBall = ({ matchId, ball, scorecard }) => {
     const score = scorecard
       ? { runs: scorecard.runs, wickets: scorecard.wickets, overs: scorecard.overs }
       : null;
+    if (keyMomentsOnly && !isKeyMomentBall(ball)) {
+      worker.emitTemplate({ matchId, ball, score, lang: 'en', reason: 'routine_ball' });
+      return;
+    }
     worker.enqueue({ matchId, ball, score, lang: 'en' });
   };
 

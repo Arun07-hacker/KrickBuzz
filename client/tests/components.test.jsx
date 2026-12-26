@@ -797,4 +797,113 @@ describe('Phase 7 React components', () => {
     );
     expect(container.querySelector('.score-card')).not.toHaveClass('hero-flash-wicket');
   });
+
+  it('MatchCentrePage updates live score from WS scorecard events without polling GET /api/matches/demo on every ball', async () => {
+    const origWS = global.WebSocket;
+    let wsInstance = null;
+    let matchDetailFetches = 0;
+
+    class MockWebSocket {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+        wsInstance = this;
+        setTimeout(() => this.onopen?.(), 0);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    global.WebSocket = MockWebSocket;
+
+    try {
+      const baseMatch = {
+        id: 'demo',
+        status: 'live',
+        format: 20,
+        cycle: 1,
+        cycleId: 'cycle-live-1',
+        currentInnings: 1,
+        teams: { teamA: 'Alpha', teamB: 'Beta', teamAShort: 'ALP', teamBShort: 'BET' },
+        scorecard: { innings: 1, runs: 6, wickets: 0, overs: '0.1', runRate: '36.00', currentBatters: [], bowlers: [] }
+      };
+
+      global.fetch = vi.fn(async (url) => {
+        const u = String(url);
+        if (u.endsWith('/api/matches/demo')) {
+          matchDetailFetches += 1;
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ match: baseMatch }) };
+        }
+        if (u.endsWith('/api/matches')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ matches: [baseMatch] }) };
+        }
+        if (u.includes('/balls')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              balls: [{ seq: 1, cycle: 1, cycleId: 'cycle-live-1', innings: 1, over: 0, ballInOver: 1, legal: true, batter: 'A', bowler: 'B', runsBat: 6, extras: 0, runs: 6 }]
+            })
+          };
+        }
+        if (u.includes('/leaderboard')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ leaderboard: [] }) };
+        }
+        if (u.includes('/summaries')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ summaries: [] }) };
+        }
+        if (u.includes('/chat')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ messages: [] }) };
+        }
+        return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({}) };
+      });
+
+      render(
+        <MemoryRouter>
+          <AuthProvider>
+            <MatchCentrePage theme="dark" onToggleTheme={() => {}} />
+          </AuthProvider>
+        </MemoryRouter>
+      );
+
+      await waitFor(() => expect(screen.getByText('6/0')).toBeInTheDocument());
+      expect(matchDetailFetches).toBe(1);
+
+      act(() => {
+        wsInstance.onmessage({
+          data: JSON.stringify({
+            type: 'ball',
+            seq: 2,
+            cycle: 1,
+            cycleId: 'cycle-live-1',
+            innings: 1,
+            over: 0,
+            ballInOver: 2,
+            legal: true,
+            batter: 'A',
+            bowler: 'B',
+            runsBat: 4,
+            extras: 0,
+            runs: 4
+          })
+        });
+        wsInstance.onmessage({
+          data: JSON.stringify({
+            type: 'scorecard',
+            matchId: 'demo',
+            cycle: 1,
+            cycleId: 'cycle-live-1',
+            scorecard: { innings: 1, runs: 10, wickets: 0, overs: '0.2', runRate: '30.00', currentBatters: [], bowlers: [] }
+          })
+        });
+      });
+
+      await waitFor(() => expect(screen.getByText('10/0')).toBeInTheDocument());
+      // Still ONLY the initial fetch — zero per-ball polling!
+      expect(matchDetailFetches).toBe(1);
+    } finally {
+      global.WebSocket = origWS;
+    }
+  });
 });

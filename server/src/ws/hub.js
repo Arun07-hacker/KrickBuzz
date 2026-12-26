@@ -121,8 +121,17 @@ export class MatchWebSocketHub {
   }
 
   #bindEvents() {
-    this._onBall = ({ matchId, ball, serverTs }) => {
+    this._onBall = ({ matchId, ball, scorecard, serverTs }) => {
       this.broadcastBall(matchId, ball, serverTs);
+      if (scorecard) {
+        this.broadcastEvent(matchId, {
+          type: 'scorecard',
+          matchId,
+          cycle: ball.cycle,
+          ...(ball.cycleId ? { cycleId: ball.cycleId } : {}),
+          scorecard
+        });
+      }
     };
     this._onCommentary = ({ matchId, seq, lang, text, source }) => {
       this.broadcastEvent(matchId, {

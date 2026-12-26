@@ -18,12 +18,12 @@ export function computeReconnectDelay(attempt, rng = Math.random) {
  * - Connects to `/ws?matchId=<id>&since=<lastSeq>`.
  * - Guarantees a single active socket per matchId (no duplicates on re-renders / StrictMode).
  * - Deduplicates balls by `seq`, sorts replays cleanly, and handles
- *   `ball`, `commentary`, `chat`, `leaderboard`, and `summary` messages.
+ *   `ball`, `scorecard`, `commentary`, `chat`, `leaderboard`, and `summary` messages.
  * - Supports a real 10s offline test (`simulateOffline`) for the Reconnect Lab.
  */
 export function useMatchSocket(
   matchId,
-  { onBall, onCommentary, onChat, onLeaderboard, onSummary, initialLastSeq = 0 } = {}
+  { onBall, onScorecard, onCommentary, onChat, onLeaderboard, onSummary, initialLastSeq = 0 } = {}
 ) {
   const [status, setStatus] = useState('reconnecting'); // 'connected' | 'reconnecting' | 'offline'
   const [lastSeq, setLastSeq] = useState(initialLastSeq);
@@ -37,8 +37,22 @@ export function useMatchSocket(
     completed: false
   });
 
-  const callbacksRef = useRef({ onBall, onCommentary, onChat, onLeaderboard, onSummary });
-  callbacksRef.current = { onBall, onCommentary, onChat, onLeaderboard, onSummary };
+  const callbacksRef = useRef({
+    onBall,
+    onScorecard,
+    onCommentary,
+    onChat,
+    onLeaderboard,
+    onSummary
+  });
+  callbacksRef.current = {
+    onBall,
+    onScorecard,
+    onCommentary,
+    onChat,
+    onLeaderboard,
+    onSummary
+  };
 
   const wsRef = useRef(null);
   const reconnectTimerRef = useRef(null);
@@ -166,6 +180,10 @@ export function useMatchSocket(
           return;
         }
 
+        if (msg.type === 'scorecard') {
+          callbacksRef.current.onScorecard?.(msg);
+          return;
+        }
         if (msg.type === 'commentary') {
           callbacksRef.current.onCommentary?.(msg);
           return;

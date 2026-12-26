@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { callGeminiText, defaultModerationProvider, withTimeout } from '../ai/llm.js';
+import {
+  callGeminiText,
+  defaultModerationProvider,
+  isGeminiCoolingDown,
+  withTimeout
+} from '../ai/llm.js';
 import { checkLocalModeration, escapeHtml } from '../config/moderation.js';
 import { logger } from '../logger.js';
 
@@ -60,8 +65,8 @@ export async function runModerationPipeline(rawText, options = {}) {
   const aiModerator = options.aiModerator || defaultModerationProvider;
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
 
-  // Avoid unnecessary warning noise when no API key is configured and default provider is used.
-  if (!options.aiModerator && !geminiKey) {
+  // Avoid unnecessary warning noise when no API key is configured or Gemini is cooling down.
+  if (!options.aiModerator && (!geminiKey || isGeminiCoolingDown())) {
     return { allowed: true, reason: null, stage: 'local_only', fallback: true };
   }
 
@@ -86,10 +91,12 @@ export async function runModerationPipeline(rawText, options = {}) {
 
     return { allowed: true, reason: null, stage: 'ai', fallback: false };
   } catch (err) {
-    logger.warn('AI moderation unavailable or timed out; failing open after local filter', {
-      code: err && typeof err === 'object' ? err.code : undefined,
-      error: err instanceof Error ? err.message : String(err)
-    });
+    if (err?.code !== 'LLM_COOLDOWN') {
+      logger.warn('AI moderation unavailable or timed out; failing open after local filter', {
+        code: err && typeof err === 'object' ? err.code : undefined,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
     return { allowed: true, reason: null, stage: 'ai_fallback_allow', fallback: true };
   }
 }

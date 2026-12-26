@@ -156,6 +156,51 @@ describe('WebSocket hub unit tests (Phase 3)', () => {
     }
   });
 
+  it('broadcasts live scorecard snapshot as a separate WS event without bloating ball payloads', async () => {
+    const events = new EventEmitter();
+    const server = http.createServer();
+    const hub = attachWebSocketHub(server, {
+      events,
+      matchExists: async () => true,
+      heartbeatIntervalMs: 60_000
+    });
+
+    const port = await listenRandomPort(server);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo`);
+    const collector = collectMessages(ws, (msgs) => msgs.length >= 2);
+
+    try {
+      await new Promise((resolve) => ws.once('open', resolve));
+      await new Promise((r) => setTimeout(r, 25));
+
+      const scorecard = { innings: 1, runs: 14, wickets: 0, overs: '1.2', runRate: '10.50' };
+      events.emit('ball', {
+        matchId: 'demo',
+        ball: { ...makeBall(10), cycle: 1, cycleId: 'cycle-a' },
+        scorecard,
+        serverTs: Date.now()
+      });
+
+      const msgs = await collector.done;
+      const ballMsg = msgs.find((m) => m.type === 'ball');
+      const scMsg = msgs.find((m) => m.type === 'scorecard');
+
+      expect(ballMsg.seq).toBe(10);
+      expect(ballMsg.scorecard).toBeUndefined();
+      expect(scMsg).toEqual({
+        type: 'scorecard',
+        matchId: 'demo',
+        cycle: 1,
+        cycleId: 'cycle-a',
+        scorecard
+      });
+    } finally {
+      ws.close();
+      await hub.close();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
   it('omitting since sends NO history and streams only live balls (since omitted = live only)', async () => {
     const events = new EventEmitter();
     let replayCalls = 0;

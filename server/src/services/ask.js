@@ -1,5 +1,5 @@
 import { collectAllowedNumbers, validateNumericalClaims } from '../ai/facts.js';
-import { callGeminiText, withTimeout } from '../ai/llm.js';
+import { callGeminiText, isGeminiCoolingDown, withTimeout } from '../ai/llm.js';
 import { logger } from '../logger.js';
 import { Ball } from '../models/index.js';
 import { getMatchOrThrow } from './matches.js';
@@ -391,7 +391,7 @@ export async function askMatch({ matchId, question, provider, timeoutMs }) {
     timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout >= 50 ? envTimeout : 6000);
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
 
-  if (!provider && !geminiKey) {
+  if (!provider && (!geminiKey || isGeminiCoolingDown())) {
     return { answer: fallbackAnswer, facts, intent: classified.intent, source: 'template' };
   }
 
@@ -429,12 +429,14 @@ export async function askMatch({ matchId, question, provider, timeoutMs }) {
 
     return { answer: cleaned, facts, intent: classified.intent, source: 'ai' };
   } catch (err) {
-    logger.warn('Ask LLM failed or timed out; using deterministic fallback', {
-      matchId,
-      intent: classified.intent,
-      code: err && typeof err === 'object' ? err.code : undefined,
-      error: err instanceof Error ? err.message : String(err)
-    });
+    if (err?.code !== 'LLM_COOLDOWN') {
+      logger.warn('Ask LLM failed or timed out; using deterministic fallback', {
+        matchId,
+        intent: classified.intent,
+        code: err && typeof err === 'object' ? err.code : undefined,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
     return { answer: fallbackAnswer, facts, intent: classified.intent, source: 'template' };
   }
 }
